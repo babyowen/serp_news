@@ -122,7 +122,7 @@ def integration(monkeypatch, tmp_path):
     import news_scorer
     import wechat_collector
     import wechat_notifications
-    import news_volume_alert
+    import feishu_sender
     from government_affairs_scoring import ScoreResult
 
     from config_store import ConfigStore, read_document
@@ -143,7 +143,6 @@ def integration(monkeypatch, tmp_path):
     monkeypatch.setenv("ENABLE_ITEM_SUMMARIZER", "1")
     monkeypatch.setenv("ENABLE_TOBACCO_CRAWLER", "0")
     monkeypatch.setattr(wechat_notifications, "_now", lambda: datetime.fromisoformat("2026-11-14T08:00:00+08:00"))
-    monkeypatch.setattr(main, "run_volume_alert", lambda **_: None)
     monkeypatch.setattr(news_item_summarizer, "table_has_region_column", lambda *_: False)
     monkeypatch.setattr(news_item_summarizer, "table_has_business_types_column", lambda *_: False)
     monkeypatch.setattr(news_item_summarizer.time, "sleep", lambda *_: None)
@@ -156,7 +155,7 @@ def integration(monkeypatch, tmp_path):
     monkeypatch.setattr(write_to_mysql, "get_connection", lambda **_: db)
     monkeypatch.setattr(write_to_mysql, "write_log", lambda *_: None)
     monkeypatch.setattr(news_item_summarizer, "get_conn", lambda: db)
-    monkeypatch.setattr(news_volume_alert, "send_feishu",
+    monkeypatch.setattr(feishu_sender, "send_feishu",
                         lambda card, **kw: cards.append(card) or True)
 
     def score(title, *_args, **_kwargs):

@@ -87,7 +87,6 @@ def test_disabled_tobacco_not_executed_or_counted_as_failed(tmp_path, monkeypatc
         commands.append(cmd)
         return 'tobacco_gov_crawler.py' not in cmd
     monkeypatch.setattr(main,'safe_subprocess_run',run)
-    monkeypatch.setattr(main,'run_volume_alert',lambda *a,**k:None)
     results=[]
     monkeypatch.setattr(main,'log_script_complete',lambda *a,**k:results.append(k))
     assert main.main(DATE)

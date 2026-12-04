@@ -474,7 +474,7 @@ def _deliver(path, record, card, message_uuid, send_fn, *, delays=(0,), check_da
         atomic_json(path, record)
         try:
             if send_fn is None:
-                from news_volume_alert import send_feishu
+                from feishu_sender import send_feishu
                 acknowledged = send_feishu(card, message_uuid=message_uuid)
             else:
                 acknowledged = send_fn(card)

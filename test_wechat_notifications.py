@@ -378,7 +378,7 @@ def test_wechat_finishes_result_after_local_registry_is_replaced(ledger, tmp_pat
 
 
 def test_wechat_api_retries_use_same_uuid_and_independent_runs_use_distinct_uuids(ledger, tmp_path, monkeypatch):
-    import news_volume_alert
+    import feishu_sender
     import requests
 
     monkeypatch.setenv("FEISHU_USER_ID", "ou_test")
@@ -395,9 +395,9 @@ def test_wechat_api_retries_use_same_uuid_and_independent_runs_use_distinct_uuid
             return self.data
 
     def post(url, **kwargs):
-        if url == news_volume_alert.FEISHU_TOKEN_URL:
+        if url == feishu_sender.FEISHU_TOKEN_URL:
             return Response({"tenant_access_token": "test-token"})
-        assert url == news_volume_alert.FEISHU_MESSAGE_URL
+        assert url == feishu_sender.FEISHU_MESSAGE_URL
         sent.append(kwargs["json"])
         return Response({"code": 0 if len(sent) > 1 else 23})
 

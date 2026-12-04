@@ -129,8 +129,7 @@ class BankNewsFeatureTests(unittest.TestCase):
                      patch.object(main, "execute_content_fetching", return_value=True) as content, \
                      patch.object(main, "execute_scoring_concurrent", return_value=(1, 0)) as scoring, \
                      patch.object(main, "run_step", return_value=True) as database, \
-                     patch.object(main, "safe_subprocess_run", return_value=True) as summary, \
-                     patch.object(main, "run_volume_alert") as volume_alert:
+                     patch.object(main, "safe_subprocess_run", return_value=True) as child:
                     self.assertTrue(main.main("2099-01-01", keyword="烟草服务银行"))
             finally:
                 os.chdir(previous_cwd)
@@ -143,8 +142,9 @@ class BankNewsFeatureTests(unittest.TestCase):
         self.assertEqual(content.call_args_list[0].args, ("2099-01-01", "烟草服务银行"))
         self.assertEqual(scoring.call_args.args[:2], ("2099-01-01", ["烟草服务银行"]))
         self.assertIn("烟草服务银行", shlex.split(database.call_args.args[0]))
-        self.assertIn("烟草服务银行", shlex.split(summary.call_args.args[0]))
-        self.assertEqual(volume_alert.call_args.kwargs["keywords"], ["烟草服务银行"])
+        summary_cmd, review_cmd = (shlex.split(call.args[0]) for call in child.call_args_list)
+        self.assertEqual(summary_cmd[1:], ["news_item_summarizer.py", "2099-01-01", "--keyword", "烟草服务银行"])
+        self.assertEqual(review_cmd[1:], ["date_review.py", "--keywords", "烟草服务银行"])
 
 
     def test_same_news_under_two_bank_terms_keeps_first_search_keyword(self):

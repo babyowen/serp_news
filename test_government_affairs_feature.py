@@ -75,10 +75,3 @@ def test_summary_final_failure_and_short_content(tmp_path,monkeypatch,length,ans
     assert (len(cursor.written)==1) is want
     if length==500: assert cursor.written==["文"*500]
     assert "score>=3" in cursor.queries[0][0] and cursor.queries[0][1][-1]==TOPIC
-
-def test_no_history_is_explicitly_reported(capsys):
-    import news_volume_alert as alert
-    sent=[]
-    assert alert.run("2099-01-01",[TOPIC],query_fn=lambda *a:(0,0),send_fn=sent.append)==[]
-    assert sent==[]
-    assert "暂无历史基线" in capsys.readouterr().out

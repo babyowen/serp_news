@@ -59,20 +59,37 @@ with patch('db_utils.get_connection',return_value=connection):
     assert ('simulated timeout' in result.stdout) is fails
 
 
-@pytest.mark.parametrize('failed_stage', ['none', 'fetch', 'content', 'scoring', 'summary', 'tobacco'])
+@pytest.mark.parametrize(
+    'failed_stage', ['none', 'fetch', 'fetch_exception', 'content', 'scoring', 'summary', 'tobacco'],
+)
 def test_pipeline_partial_failure_is_not_logged_as_success(tmp_path, monkeypatch, failed_stage):
+    import db_utils
     import main
+
+    def fetch(*args):
+        if failed_stage == 'fetch_exception':
+            raise RuntimeError('simulated fetching failure')
+        return failed_stage != 'fetch'
+
+    def run_child(cmd, *args, **kwargs):
+        stages = {'news_item_summarizer.py': 'summary', 'tobacco_gov_crawler.py': 'tobacco'}
+        return stages.get(shlex.split(cmd)[1]) != failed_stage
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('RUN_LOG_PATH', str(tmp_path / 'batch.log'))
-    monkeypatch.setattr(main, 'execute_news_fetching', lambda *a: failed_stage != 'fetch')
+    monkeypatch.setattr(main, 'execute_news_fetching', fetch)
     monkeypatch.setattr(main, 'execute_content_fetching', lambda *a: failed_stage != 'content')
     monkeypatch.setattr(main, 'execute_scoring_concurrent', lambda *a, **kw: (0, 1) if failed_stage == 'scoring' else (1, 0))
     monkeypatch.setattr(main, 'run_step', lambda *a: True)
-    monkeypatch.setattr(main, 'safe_subprocess_run', lambda cmd, *a, **kw: not ((failed_stage == 'summary' and 'news_item_summarizer.py' in cmd) or (failed_stage == 'tobacco' and 'tobacco_gov_crawler.py' in cmd)))
+    child = Mock(side_effect=run_child)
+    monkeypatch.setattr(main, 'safe_subprocess_run', child)
     monkeypatch.setenv('ENABLE_ITEM_SUMMARIZER', '1')
-    alert, complete = Mock(), Mock()
-    monkeypatch.setattr(main, 'run_volume_alert', alert)
+    monkeypatch.setenv('ENABLE_TOBACCO_CRAWLER', '1')
+    database = Mock(side_effect=AssertionError('unexpected volume baseline query'))
+    monkeypatch.setattr(db_utils, 'get_connection', database)
+    complete = Mock()
     monkeypatch.setattr(main, 'log_script_complete', complete)
     assert main.main('2026-09-19') is (failed_stage == 'none')
     assert complete.call_args.kwargs['success'] is (failed_stage == 'none')
-    alert.assert_called_once()
+    assert shlex.split(child.call_args.args[0])[1] == 'date_review.py'
+    database.assert_not_called()
