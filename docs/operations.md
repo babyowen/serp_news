@@ -83,6 +83,8 @@ cd /path/to/serp_news && .venv/bin/python main.py
 
 该主关键词会依次检索工商银行、农业银行、中国银行、建设银行、交通银行、中信银行、浦发银行和南京银行，并写入生产表 `scored_news`。
 
+每日新闻量检查由 Hermes 负责。`main.py` 已移除旧的新闻量波动飞书预警。机关事务官微结果和漏跑检查继续使用现有飞书配置。
+
 ## 运行后核验
 
 Issue #18 / PR #21 部署当天及后两天的完整验收，按 [上线检查方案](post-deployment-verification.md) 执行；部署前先填写运行记录并留存基线，明后天可直接让 AI 按该文档只读检查。

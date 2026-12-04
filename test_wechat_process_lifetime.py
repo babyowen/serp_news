@@ -49,7 +49,7 @@ import json, os, shlex, sys
 from pathlib import Path
 from types import SimpleNamespace
 import main
-import news_volume_alert
+import feishu_sender
 import wechat_notifications
 from datetime import datetime
 from topic_config import TOPIC
@@ -66,8 +66,7 @@ main.prepare_batch = lambda *a: (snapshot, keywords)
 main.execute_news_fetching = lambda *a, **kw: True
 main.execute_content_fetching = lambda day, kw: main.safe_subprocess_run(
     shlex.join([sys.executable, "-B", "fetch_content.py"]), "content", retries=1)
-main.run_volume_alert = lambda **kw: None
-news_volume_alert.send_feishu = lambda *a, **kw: True
+feishu_sender.send_feishu = lambda *a, **kw: True
 wechat_notifications._now = lambda: datetime.fromisoformat("2026-11-14T08:00:00+08:00")
 for kw in keywords:
     path = Path("output/2026-11-13") / ("2026-11-13_" + kw + ".json")

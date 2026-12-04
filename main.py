@@ -26,7 +26,6 @@ from error_handler import (
     log_script_complete,
     ErrorHandler
 )
-from news_volume_alert import run as run_volume_alert
 
 STATUS_FILE = os.path.join("output", "run_status.json")
 
@@ -497,9 +496,6 @@ def main(date=None, keyword=None, adopt_existing_config=False, config_revision=N
             _update_step("tobacco", "skipped")
             tobacco_success = True
 
-        # 步骤8：新闻量波动预警已挪到 main() 末尾的收尾路径，
-        # 确保前置步骤任一异常仍能触发预警（issue #11 验收第 1 条）
-
         # 统计整体执行情况
         total_steps = 7 if tobacco_active else 6
         successful_steps = sum([
@@ -558,18 +554,6 @@ def main(date=None, keyword=None, adopt_existing_config=False, config_revision=N
                 except Exception as exc:
                     print(f"[WARN] 官微结果登记失败: {type(exc).__name__}")
                     main_success = False
-
-    # 步骤8：新闻量波动预警 —— 收尾路径，任何前置异常后仍执行
-    # KeyboardInterrupt 已通过 sys.exit(130) 提前退出，不会走到这里
-    # 预警自身异常被吞，不影响退出码
-    if active_keywords:
-        print(f"\n[步骤8] 开始执行步骤8：新闻量波动预警阶段")
-        try:
-            run_volume_alert(target_date=date, keywords=active_keywords)
-        except Exception as e:
-            print(f"[WARN] 新闻量波动预警失败: {e}")
-    else:
-        print("\n[步骤8] 未确定有效主关键词，跳过新闻量波动预警")
 
     # Review work has its own outcome and must not invalidate today's completed batch.
     if active_keywords:

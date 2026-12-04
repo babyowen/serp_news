@@ -411,10 +411,9 @@ print(json.dumps(get_snapshot().summary()))
             target = directory / "2099-01-01_养老_scored.json"
             target.write_text('[{"title":"固定新闻","score":5}]')
         return True
-    with patch.object(main, "safe_subprocess_run", side_effect=stage), patch.object(main, "run_volume_alert") as alert:
+    with patch.object(main, "safe_subprocess_run", side_effect=stage):
         assert main.main("2099-01-01", keyword="养老") is True
     assert seen == ["fetch_and_filter", "fetch_content", "news_scorer", "write_to_mysql", "news_item_summarizer", "date_review"]
-    alert.assert_called_once_with(target_date="2099-01-01", keywords=["养老"])
     log = next((ctx.root / "output" / "2099-01-01").glob("run_*.log")).read_text()
     assert ctx.first.token in log and ctx.first.sha256 in log
 
@@ -448,11 +447,10 @@ def test_19_unusable_configuration_stops_pipeline_before_any_service_or_output(c
     import main
     absent = ctx.root / "missing.sqlite3"
     monkeypatch.setenv("SERP_CONFIG_STORE", str(absent))
-    with patch.object(main, "execute_news_fetching") as fetch, patch.object(main, "safe_subprocess_run") as child, patch.object(main, "run_volume_alert") as alert:
+    with patch.object(main, "execute_news_fetching") as fetch, patch.object(main, "safe_subprocess_run") as child:
         assert main.main("2099-01-01", keyword="养老") is False
         fetch.assert_not_called()
         child.assert_not_called()
-        alert.assert_not_called()
     assert not absent.exists()
     assert not (ctx.root / "output" / "2099-01-01").exists()
 
