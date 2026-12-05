@@ -140,6 +140,7 @@ TZ=Asia/Shanghai /www/wwwroot/serp_news/.venv/bin/python -B wechat_notifications
 ### 诊断与恢复
 
 - `output/YYYY-MM-DD/diagnostics/wechat_collection.json` 保存逐账号采集状态、文章和费用。同目录的 `wechat_collection_state.json` 是续跑缓存，两者一起保留。同日主流程可恢复失败来源，正常零篇单独标记。
+- 历史列表逐篇校验，身份和日期通过的目标日文章继续处理。报告中的 `history_diagnostics` 记录异常页的乱序、重复和条目拒绝原因。乱序时用下一页核对日期覆盖，仍无法确认时保存游标，供同日续跑。
 - `output/wechat_runs/YYYY-MM-DD/` 保存各次运行和通知状态，`stages/<run_id>/` 保存评分、入库和摘要的阶段报告。主任务收尾最多尝试发送三次，失败记录进入待发送状态，由独立检查处理。
 - 同日主流程与采集阶段都有互斥保护。主流程异常退出后，仍在工作的业务子进程继续持有同日锁和运行租约，直到最后一个子进程退出；父进程消失不代表可以立即续跑。不要删除锁文件或缓存来强制并行；先确认已有进程是否结束。
 - 这些目录需由任务运行用户读写，并随运行数据备份。清理记录会丢失续跑缓存和通知去重依据。

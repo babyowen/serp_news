@@ -15,6 +15,7 @@ BIZ = "MzA3MDc2NzA4Nw=="
 OTHER_BIZ = "Mzg2MjU5ODk0NA=="
 BODY = "会议通报了全市公共机构能耗情况，并部署了下一阶段节能改造工作。"
 LIST_EDGE = {
+    "older": (1794499198, "2026-11-12 23:59:58"),
     "before": (1794499199, "2026-11-12 23:59:59"),
     "start": (1794499200, "2026-11-13 00:00:00"),
     "end": (1794585599, "2026-11-13 23:59:59"),
@@ -128,7 +129,6 @@ def test_wechat_paginates_multi_article_posts_across_beijing_day_boundaries(tmp_
 @pytest.mark.parametrize("bad_page", [
     page(article(100, biz=OTHER_BIZ)),
     page(article(100), ghid=CITY),
-    page(article(100), article(101, when="end"), article(102, when="after")),
     {**page(article(100)), "error_msg": "possibly redirected"},
     {**page(article(100)), "data": None},
     page({**article(100), "post_time_str": "2026-11-14 00:00:01"}),
@@ -144,20 +144,89 @@ def test_wechat_abnormal_page_does_not_fetch_unverified_articles(tmp_path, bad_p
     assert client.calls == [("history", GOV, "")]
 
 
-@pytest.mark.parametrize("continuation", [
-    page(article(100), offset="cursor", end=0),
-    page(article(101), offset="cursor", end=0),
-    page(article(100), offset="different", end=0),
-    page(article(101, when="after"), offset="different", end=0),
+@pytest.mark.parametrize(("continuation", "titles"), [
+    (page(article(100), offset="cursor", end=0), ["文章100-1"]),
+    (page(article(101), offset="cursor", end=0), ["文章100-1", "文章101-1"]),
+    (page(article(100), offset="different", end=0), ["文章100-1"]),
 ])
-def test_wechat_stale_pagination_retains_known_target_articles(tmp_path, continuation):
+def test_wechat_stale_pagination_retains_known_target_articles(tmp_path, continuation, titles):
     client = Provider({(GOV, ""): [page(article(100), offset="cursor", end=0)],
                        (GOV, "cursor"): [continuation]})
     report = collect(tmp_path, client)
     assert not report["complete"]
     assert report["accounts"][0]["status"] == "failed"
-    assert [row["title"] for row in report["articles"]] == ["文章100-1"]
+    assert [row["title"] for row in report["articles"]] == titles
     assert report["api_cost"] == 0.28
+
+
+def test_wechat_out_of_order_page_keeps_target_articles_and_checks_next_page(tmp_path):
+    current = article(100, when="end")
+    recent = article(101)
+    client = Provider({
+        (GOV, ""): [page(current, recent, article(99, when="older"), article(98, when="before"),
+                         offset="confirm", end=0)],
+        (GOV, "confirm"): [page(article(97, when="older"), offset="unused", end=0)],
+    })
+    report = collect(tmp_path, client)
+    assert report["complete"] and report["api_cost"] == 0.28
+    assert report["accounts"][0]["history_diagnostics"][0]["out_of_order"]
+    assert [row["title"] for row in report["articles"]] == ["文章100-1", "文章101-1"]
+    assert client.calls == [
+        ("history", GOV, ""), ("history", GOV, "confirm"),
+        ("http", current["url"]), ("http", recent["url"]),
+    ]
+
+
+def test_wechat_same_rows_with_new_cursor_stops_without_spending_another_page(tmp_path):
+    entries = [article(100, when="end"), article(101)]
+    client = Provider({
+        (GOV, ""): [page(*entries, offset="duplicate", end=0)],
+        (GOV, "duplicate"): [page(*entries, offset="unused", end=0)],
+    })
+    report = collect(tmp_path, client)
+    assert not report["complete"] and report["api_cost"] == 0.28
+    assert report["accounts"][0]["error"] == "历史列表翻页内容重复"
+    assert report["accounts"][0]["count"] == 2
+
+
+def test_wechat_unconfirmed_order_keeps_articles_and_next_cursor_for_resume(tmp_path):
+    first, second = article(100), article(101)
+    client = Provider({
+        (GOV, ""): [page(article(99, when="before"), first, offset="confirm", end=0)],
+        (GOV, "confirm"): [page(second, offset="resume", end=0)],
+        (GOV, "resume"): [page(article(98, when="before"))],
+    })
+    report = collect(tmp_path, client)
+    assert not report["complete"] and report["api_cost"] == 0.28
+    assert "覆盖未确认" in report["accounts"][0]["error"]
+    assert [row["title"] for row in report["articles"]] == ["文章100-1", "文章101-1"]
+    client.calls.clear()
+    recovered = collect(tmp_path, client)
+    assert recovered["complete"] and recovered["reused_count"] == 2
+    assert client.calls == [("history", GOV, "resume")]
+
+
+def test_wechat_mixed_identity_page_salvages_target_rows_across_pages_and_can_recover(tmp_path):
+    first, second, third = article(100), article(101), article(102)
+    foreign = article(102, biz=OTHER_BIZ)
+    client = Provider({
+        (GOV, ""): [page(first, foreign, first, offset="next", end=0), page(first, third, second)],
+        (GOV, "next"): [page(second)],
+    })
+    report = collect(tmp_path, client)
+    assert not report["complete"] and report["api_cost"] == 0.28
+    assert "身份与注册账号不符" in report["accounts"][0]["error"]
+    assert report["accounts"][0]["history_diagnostics"] == [{
+        "page": 1, "out_of_order": False, "duplicates": 1,
+        "rejected": {"历史列表文章身份与注册账号不符": 1},
+    }]
+    assert [row["title"] for row in report["articles"]] == ["文章100-1", "文章101-1"]
+    assert ("http", foreign["url"]) not in client.calls
+    client.calls.clear()
+    recovered = collect(tmp_path, client)
+    assert recovered["complete"] and recovered["reused_count"] == 2
+    assert recovered["collected_count"] == 1 and recovered["api_cost"] == 0.14
+    assert client.calls == [("history", GOV, ""), ("http", third["url"])]
 
 
 @pytest.mark.parametrize(("ending", "status"), [
@@ -206,6 +275,12 @@ def test_wechat_completed_pages_resume_from_saved_cursor(tmp_path, no_retry_wait
     report = collect(tmp_path, client)
     assert not report["complete"]
     assert report["articles"][0]["content"] == BODY
+    checkpoint = tmp_path / "output" / DAY / "diagnostics" / "wechat_collection_state.json"
+    saved = json.loads(checkpoint.read_text())
+    saved_account = saved["accounts"][f"{GOV}/{BIZ}"]
+    for field in ("history_diagnostics", "confirm_history_boundary", "restart_history", "last_page_ids"):
+        saved_account.pop(field, None)
+    checkpoint.write_text(json.dumps(saved))
     client.calls.clear()
     report = collect(tmp_path, client)
     assert report["complete"] and report["api_cost"] == 0.14

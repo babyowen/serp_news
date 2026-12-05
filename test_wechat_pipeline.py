@@ -248,6 +248,25 @@ def test_wechat_main_reuses_completed_sources_and_scores_new_articles(integratio
                if script == "write_to_mysql.py")
 
 
+def test_wechat_main_processes_verified_article_from_incomplete_account(integration):
+    main, accounts, provider, db, scored, cards, _ = integration
+    source, other = accounts[:2]
+    verified = article(101, biz=source["biz"])
+    provider.pages[source["ghid"], ""] = [
+        page(article(102, biz=other["biz"]), verified, ghid=source["ghid"]),
+    ]
+
+    assert main.main(DAY, keyword=TOPIC) is False
+    run = ledger()
+    assert run["status"] == "partial"
+    assert run["outcome"]["collection"]["failed_accounts"] == [
+        {"ghid": source["ghid"], "name": source["name"], "cause": "identity"},
+    ]
+    assert scored == [verified["title"]]
+    assert [(row["link"], row["short_summary"]) for row in db.rows] == [(verified["url"], BODY)]
+    assert len(cards) == 1
+
+
 def test_wechat_main_zero_and_beijing_check(integration):
     from wechat_notifications import check_missing
 
