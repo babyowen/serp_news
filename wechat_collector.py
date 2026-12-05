@@ -1,5 +1,6 @@
 """Collect verified government WeChat articles for one Beijing business day."""
 import argparse
+from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import fcntl
@@ -261,42 +262,84 @@ def _history_article(item, account, target_date):
 
 
 def _read_page(response, account, state, target_date):
+    """Keep verified rows and return whether to stop paging this account for now."""
     if response.get("ghid") != account["ghid"]:
         raise CollectionError("历史列表原始 ID 与注册账号不符")
     entries, end = response.get("data"), response.get("is_end")
     if (response.get("error_msg") or not isinstance(entries, list)
             or type(end) not in (int, bool) or end not in (0, 1) or (not entries and not end)):
         raise CollectionError("历史列表页格式异常")
+    rows, ids, rejected = [], set(), Counter()
+    duplicates = 0
+    for item in entries:
+        try:
+            row, instant = _history_article(item, account, target_date)
+        except CollectionError as exc:
+            rejected[str(exc)] += 1
+            continue
+        article_id = row["wechat_article_id"]
+        if article_id in ids:
+            duplicates += 1
+            continue
+        ids.add(article_id)
+        rows.append((row, instant))
+        if row["date"] == target_date:
+            state["articles"].setdefault(article_id, {
+                "history_evidence": row["publication_check"]["evidence"], "row": row,
+            })
+
+    instants = [instant for _, instant in rows]
+    out_of_order = any(first < second for first, second in zip(instants, instants[1:]))
+    if rows and state["oldest_time"] is not None:
+        out_of_order |= max(instants) > state["oldest_time"]
+
+    diagnostics = state.setdefault("history_diagnostics", {})
+    page_number = len(state["visited_offsets"]) + 1
+    if out_of_order or rejected or duplicates:
+        diagnostics[str(page_number)] = {
+            "page": page_number, "out_of_order": out_of_order,
+            "duplicates": duplicates, "rejected": dict(rejected),
+        }
+    else:
+        diagnostics.pop(str(page_number), None)
+
     offset = response.get("offset")
     if not end and (not isinstance(offset, str) or not offset.strip()
                     or offset in state["visited_offsets"] or offset == state["offset"]):
         raise CollectionError("历史列表翻页游标重复或缺失")
-    rows = [_history_article(item, account, target_date) for item in entries]
-    instants = [instant for _, instant in rows]
-    if any(a < b for a, b in zip(instants, instants[1:])):
-        raise CollectionError("历史列表发布时间顺序异常")
-    ids = [row["wechat_article_id"] for row, _ in rows]
-    if len(set(ids)) != len(ids):
-        raise CollectionError("历史列表含重复文章")
-    if rows and state["oldest_time"] is not None:
-        if instants[0] > state["oldest_time"]:
-            raise CollectionError("历史列表翻页时间倒退")
-        if set(ids) <= set(state["boundary_ids"]):
-            raise CollectionError("历史列表翻页内容重复")
-    done = bool(end or (rows and rows[-1][0]["date"] < target_date))
+    prior_ids = set(state["boundary_ids"]).union(state.get("last_page_ids", ()))
+    if ids and ids.issubset(prior_ids):
+        raise CollectionError("历史列表翻页内容重复")
+
+    checking_boundary = state.get("confirm_history_boundary", False)
+    older_rows = sum(row["date"] < target_date for row, _ in rows)
+    has_order_warning = any(page["out_of_order"] for page in diagnostics.values())
+    coverage_confirmed = bool(end)
+    if older_rows:
+        # An isolated older row cannot establish the date boundary once ordering is uncertain.
+        if checking_boundary or has_order_warning or rejected:
+            coverage_confirmed |= older_rows == len(rows) and not out_of_order and not rejected
+        else:
+            coverage_confirmed = True
+
     if rows:
-        oldest = instants[-1]
+        oldest = min(instants)
         boundary_ids = (state["boundary_ids"].copy() if oldest == state["oldest_time"] else [])
         boundary_ids.extend(row["wechat_article_id"] for row, instant in rows
                             if instant == oldest and row["wechat_article_id"] not in boundary_ids)
         state.update(oldest_time=oldest, boundary_ids=boundary_ids)
-    for row, _ in rows:
-        if row["date"] == target_date:
-            state["articles"].setdefault(row["wechat_article_id"], {
-                "history_evidence": row["publication_check"]["evidence"], "row": row,
-            })
     state["visited_offsets"].append(state["offset"])
-    state.update(offset=offset if not done else "", list_done=done, list_error=None)
+    unresolved = any(page["rejected"] for page in diagnostics.values())
+    pause = checking_boundary and not coverage_confirmed
+    state.update(
+        last_page_ids=sorted(ids),
+        offset="" if coverage_confirmed else offset,
+        list_done=coverage_confirmed and not unresolved,
+        confirm_history_boundary=not coverage_confirmed and (checking_boundary or older_rows > 0),
+        restart_history=coverage_confirmed and unresolved,
+        list_error="历史列表目标日覆盖未确认" if pause else None,
+    )
+    return coverage_confirmed or pause
 
 
 def _text(element):
@@ -428,17 +471,23 @@ class _CollectionState:
 
 def _collect_account(client, journal, account):
     key, state = journal.account(account)
+    if state.pop("restart_history", False):
+        # Revisit rejected entries on a later run while reusing verified article checkpoints.
+        state.update(offset="", visited_offsets=[], oldest_time=None, boundary_ids=[],
+                     last_page_ids=[], history_diagnostics={}, confirm_history_boundary=False)
     for _ in range(MAX_PAGES_PER_ACCOUNT):
         if state["list_done"]:
             break
         try:
             page = journal.request(state, client.post_history, account["ghid"], state["offset"])
-            _read_page(page, account, state, journal.target_date)
+            stop_paging = _read_page(page, account, state, journal.target_date)
         except CollectionError as exc:
             state["list_error"] = str(exc)
             journal.save()
             break
         journal.save()
+        if stop_paging:
+            break
     else:
         if not state["list_done"]:
             state["list_error"] = "历史列表达到本次分页上限"
@@ -484,19 +533,26 @@ def _account_report(account, journal, key, state):
     articles = [{**record["row"], "source": account["name"], "search_keyword": account["name"]}
                 for record in state["articles"].values()]
     failures = sum(row["wechat_content_status"] == "failed" for row in articles)
-    error = state["list_error"]
+    history_diagnostics = list(state.get("history_diagnostics", {}).values())
+    rejections = Counter()
+    for page in history_diagnostics:
+        rejections.update(page["rejected"])
+    errors = [state["list_error"]] if state["list_error"] else []
+    if rejections:
+        errors.extend(f"{count} 条未通过：{reason}" for reason, count in rejections.items())
     if failures:
         first_error = next(row["wechat_content_error"] for row in articles if row["wechat_content_status"] == "failed")
-        article_error = f"{failures} 篇正文未通过：{first_error}"
-        error = "；".join(filter(None, (error, article_error)))
+        errors.append(f"{failures} 篇正文未通过：{first_error}")
     costs = _cost(state["total_api_cost"])
     reused = len(previous_ids & state["articles"].keys())
-    status = "failed" if error else ("ok" if articles else "empty")
+    status = "failed" if errors else ("ok" if articles else "empty")
     report = {
-        "ghid": account["ghid"], "name": account["name"], "status": status, "error": error,
+        "ghid": account["ghid"], "name": account["name"], "status": status, "error": "；".join(errors) or None,
         "count": len(articles), "collected_count": len(articles) - reused, "reused_count": reused,
         "api_cost": float(costs - previous_cost), "total_api_cost": float(costs),
     }
+    if history_diagnostics:
+        report["history_diagnostics"] = history_diagnostics
     return report, articles
 
 
