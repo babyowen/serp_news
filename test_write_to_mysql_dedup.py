@@ -81,7 +81,11 @@ class BatchDedupTests(unittest.TestCase):
         try:
             write_to_mysql.cursor = fake_cursor
             write_to_mysql.conn = fake_connection
-            write_to_mysql.insert_scored_news(path, "烟草服务银行")
+            with patch.object(write_to_mysql, "write_log") as log:
+                write_to_mysql.insert_scored_news(path, "烟草服务银行")
+            event = json.loads(log.call_args.args[0].split(" ", 1)[1])
+            self.assertEqual(event, {"topic":"烟草服务银行","rows":4,"candidates":3,
+                                     "scored":0,"duplicates":2,"inserted":1,"failed":0})
         finally:
             write_to_mysql.cursor, write_to_mysql.conn = previous_cursor, previous_connection
             os.unlink(path)
@@ -114,7 +118,7 @@ class BatchDedupTests(unittest.TestCase):
             write_to_mysql.cursor, write_to_mysql.conn = previous_cursor, previous_connection
 
         self.assertEqual(insert_mock.call_count, 2)
-        connection_mock.assert_called_once_with(autocommit=False)
+        connection_mock.assert_called_once_with(autocommit=False, read_timeout=90)
         self.assertTrue(failed_connection.closed)
         self.assertIs(reconnected_connection, replacement_connection)
         self.assertIs(reconnected_cursor, replacement_connection.cursor_instance)
@@ -252,3 +256,44 @@ def test_existing_whitespace_duplicates_are_preserved_and_exact_link_is_retained
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_recovery_preview_apply_and_repeat(import_batch, monkeypatch, tmp_path):
+    from test_wechat_pipeline import news, DAY
+    from pathlib import Path
+
+    db, _ = import_batch
+    monkeypatch.chdir(tmp_path)
+    topic = "政府基金"
+    monkeypatch.setattr(write_to_mysql, "DEFAULT_KEYWORDS", [topic])
+    pin = Mock()
+    monkeypatch.setattr("batch_config.prepare_batch", pin)
+    path = Path("output") / DAY / f"{DAY}_{topic}_scored.json"
+    path.parent.mkdir(parents=True)
+    old = dict(news("旧闻", "https://example.test/a", topic), score=4, score_status="ok")
+    new = dict(news("新  闻", "https://example.test/b", topic), score=3, score_status="ok")
+    db.rows.append(dict(old, score=1, short_summary="保留原文"))
+    path.write_text(json.dumps([old, new, dict(news("新 闻", "https://example.test/c", topic), score=3, score_status="ok")]))
+    assert write_to_mysql.recover_topic(DAY, topic)
+    pin.assert_not_called()
+    assert len(db.rows)==1 and not db.uncommitted
+    for _ in range(2):
+        assert write_to_mysql.recover_topic(DAY, topic, apply=True)
+        assert [row["score"] for row in db.rows]==[1,3]
+        assert db.rows[0]["short_summary"]=="保留原文"
+    path.write_text(json.dumps([dict(old, keyword="养老")]))
+    with pytest.raises(ValueError):
+        write_to_mysql.recover_topic(DAY, topic, apply=True)
+    with pytest.raises(ValueError):
+        write_to_mysql.recover_topic(DAY, "江苏机关事务", apply=True)
+
+
+def test_no_automatic_replay_when_regular_commit_ack_lost(import_batch, tmp_path):
+    from test_wechat_pipeline import news
+    db,_ = import_batch
+    db.lose_commit_ack = True
+    path = tmp_path / "sample.json"
+    path.write_text(json.dumps([news("测试", "https://example.test/c", "养老")]))
+    with pytest.raises(write_to_mysql.CommitUnconfirmed):
+        write_to_mysql.import_scored_news_with_retry(path, "养老")
+    assert len(db.rows)==1

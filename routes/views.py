@@ -2,7 +2,7 @@
 import os
 import json
 import datetime
-from flask import jsonify, render_template, send_from_directory, request, Blueprint, abort, url_for
+from flask import jsonify, render_template, request, Blueprint, abort, url_for
 from db_utils import get_connection, get_table_name
 from runtime_config import value
 
@@ -155,12 +155,20 @@ def news_summary(news_id):
 
 @views_bp.route("/date/<date>")
 def show_date(date):
+    try:
+        if datetime.date.fromisoformat(date).isoformat() != date:
+            abort(404)
+    except ValueError:
+        abort(404)
     date_dir = os.path.join(OUTPUT_DIR, date)
-    if not os.path.exists(date_dir):
+    if os.path.islink(date_dir) or not os.path.isdir(date_dir):
         return f"日期 {date} 不存在", 404
 
     # 解析文件：优先用_scored.json，提取真实关键词
-    files = [f for f in os.listdir(date_dir) if f.endswith(".json") and "_" in f and not f.startswith("raw_") and not f.startswith("tmp_")]
+    # Only project dated news files into the public view. Do not expose raw output.
+    with os.scandir(date_dir) as entries:
+        files = [f.name for f in entries if f.name.startswith(date + "_")
+                 and f.name.endswith(".json") and f.is_file(follow_symlinks=False)]
     keyword_map = {}  # keyword -> best filename (prefer _scored)
     for fname in files:
         # 去掉日期前缀和.json后缀，取中间部分作为关键词
@@ -206,14 +214,9 @@ def show_date(date):
                         "score": item.get("score", ""),
                     })
                 news_data.append({"file": fname, "items": filtered_items})
-        except Exception as e:
-            news_data.append({"file": fname, "items": [], "error": str(e)})
+        except (OSError, ValueError, TypeError, AttributeError):
+            news_data.append({"file": fname, "items": [], "error": "新闻文件暂时无法读取"})
     return render_template("date.html", date=date, keyword=keyword, news_data=news_data, keywords=keywords)
-
-
-@views_bp.route("/output/<path:filename>")
-def download_file(filename):
-    return send_from_directory(OUTPUT_DIR, filename)
 
 
 @views_bp.route("/database")

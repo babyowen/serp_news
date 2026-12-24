@@ -59,7 +59,7 @@ def is_mysql_connection_error(error):
     return "lost connection" in message or "server has gone away" in message
 
 
-def reconnect_database():
+def reconnect_database(read_timeout=30):
     """重建全局连接和游标，避免后续关键词复用已失效的连接。"""
     global conn, cursor
 
@@ -69,13 +69,15 @@ def reconnect_database():
         except Exception:
             pass
 
-    conn = get_connection(autocommit=False)
+    conn = get_connection(autocommit=False, read_timeout=read_timeout)
     cursor = conn.cursor()
 
 
 def rollback_or_reconnect_after_error(error):
     if is_mysql_connection_error(error):
-        reconnect_database()
+        # Only this importer gets a longer read window on timeout. Keep the retry cap.
+        timeout = 90 if error.args and error.args[0] == 2013 and "timed out" in str(error).lower() else 30
+        reconnect_database(read_timeout=timeout)
         return
 
     try:
@@ -124,14 +126,19 @@ def import_scored_news_with_retry(filepath, keyword, max_attempts=2, report=Fals
 # 数据获取：从json_path读取新闻列表
 # 执行：同一主关键词内查重（title+link），过滤空内容，不存在则插入scored_news表
 # 结果：成功/跳过/失败数统计，写入日志
-def insert_scored_news(json_path, keyword, report=False):
+def insert_scored_news(json_path, keyword, report=False, *, preview=False, repair_date=None):
     with open(json_path, 'r', encoding='utf-8') as f:
         data = json.load(f)
+    if repair_date is not None:
+        if not data or any(row.get("fetchdate") != repair_date or row.get("keyword") != keyword
+                           or not row.get("title") or not row.get("link") for row in data):
+            raise ValueError("补录文件日期、主题或标题链接不完整")
     success, fail, skip = 0, 0, 0
     completed_links, failed_links = set(), set()
     rows_by_link, titles_to_links = {}, {}
     empty_content_skip = 0
     dup_title_skip = 0
+    duplicate_count = 0
 
     # On legacy production tables without the keyword/title/link index, doing two
     # SELECTs for every item turns one batch into many full-table scans. Load the
@@ -151,6 +158,9 @@ def insert_scored_news(json_path, keyword, report=False):
         if not content or content.strip() == '':
             empty_content_skip += 1
             continue
+        if repair_date is not None and (item.get("score_status") != "ok"
+                or type(item.get("score")) is not int or not 0 <= item["score"] <= 5):
+            raise ValueError("候选存在未完成的评分，停止补录")
         candidate_items.append((item, content))
 
     existing_title_links = set()
@@ -176,6 +186,7 @@ def insert_scored_news(json_path, keyword, report=False):
         # 仅比较时合并标题空白；原始标题和正文不改写，主关键词之间不合并。
         if title is not None and link is not None and (key, link) in existing_title_links:
             skip += 1
+            duplicate_count += 1
             completed_links.add(link)
             rows_by_link[link] = {"status": "duplicate", "stored_link": link}
             continue
@@ -187,6 +198,11 @@ def insert_scored_news(json_path, keyword, report=False):
             rows_by_link[link] = {"status": "duplicate", "stored_link": titles_to_links[key]}
             continue
 
+        if preview:
+            titles_to_links[key] = link
+            existing_titles.add(key)
+            success += 1
+            continue
         sql = f'''
         INSERT INTO {TABLE_NAME} (
             date, title, link, source, fetchdate, sourceapi, thumbnail, keyword, content, wordcount, custom_grab, score, search_keyword
@@ -231,10 +247,13 @@ def insert_scored_news(json_path, keyword, report=False):
             failed_links.add(link)
             rows_by_link[link] = {"status": "failed"}
             write_log(f"[导入异常] {item.get('title', '')[:30]}... 错误: {e}")
+    if preview:
+        return dict(rows=len(data), candidates=len(candidate_items),
+                    duplicates=duplicate_count + dup_title_skip, missing=success)
     try:
         conn.commit()
     except pymysql.MySQLError as exc:
-        if report and is_mysql_connection_error(exc):
+        if is_mysql_connection_error(exc):
             # Replaying a possibly committed insert would turn unknown inserts into duplicates.
             raise CommitUnconfirmed("insert commit acknowledgement lost") from exc
         raise
@@ -245,6 +264,11 @@ def insert_scored_news(json_path, keyword, report=False):
     if fail:
         parts.append(f"失败: {fail}")
     write_log(f"[{now}] 导入数据库 {keyword}: {', '.join(parts)}")
+    write_log("[TOPIC_IMPORT] " + json.dumps(dict(
+        topic=keyword, rows=len(data), candidates=len(candidate_items),
+        scored=sum(item.get("score_status") == "ok" for item, _ in candidate_items),
+        duplicates=duplicate_count + dup_title_skip, inserted=success, failed=fail,
+    ), ensure_ascii=False))
     if report:
         return {"ok": fail == 0, "completed_links": sorted(link for link in completed_links if link),
                 "failed_links": sorted(link for link in failed_links if link), "rows": rows_by_link}
@@ -489,6 +513,32 @@ def _import_wechat_batch(filepath, run, scoring):
     return result["ok"]
 
 
+def recover_topic(day, keyword, apply=False):
+    """Use only a pinned, complete regular topic. No metadata, rescoring or historical updates."""
+    from batch_config import prepare_batch, validate_date
+    from government_affairs_scoring import scored_file_complete
+
+    validate_date(day)
+    if not keyword or keyword == TOPIC or keyword not in DEFAULT_KEYWORDS:
+        raise ValueError("仅支持指定单一常规主题")
+    path = os.path.join("output", day, f"{day}_{keyword}_scored.json")
+    if not os.path.isfile(path) or not scored_file_complete(path, keyword):
+        raise ValueError("评分文件缺失或校验不通过")
+    check = partial(insert_scored_news, preview=True, repair_date=day)
+    before = run_with_connection_retry("补录核对", check, path, keyword)
+    conn.rollback()
+    print(f"[补录核对] {keyword} {before}")
+    if not apply or not before["missing"]:
+        return True
+    prepare_batch(day, keyword)
+    insert = partial(insert_scored_news, report=True, repair_date=day)
+    result = run_with_connection_retry("定向补录", insert, path, keyword)
+    after = run_with_connection_retry("补录复核", check, path, keyword)
+    conn.rollback()
+    print(f"[补录复核] {keyword} {after}")
+    return result["ok"] and not after["missing"]
+
+
 @with_error_handling("write_to_mysql.py", "main")
 def main():
     """主函数：处理数据库导入任务"""
@@ -502,7 +552,12 @@ def main():
         parser = argparse.ArgumentParser()
         parser.add_argument('--date', type=str, help='指定日期，格式YYYY-MM-DD')
         parser.add_argument('--keyword', choices=DEFAULT_KEYWORDS, help='只导入指定主关键词')
+        parser.add_argument('--recover', choices=('preview','apply'), help='按评分文件核对或仅补缺，不更新已有评分')
         args = parser.parse_args()
+        if args.recover:
+            result = recover_topic(args.date, args.keyword, apply=args.recover == 'apply')
+            log_script_complete("write_to_mysql.py", success=result, message="定向补录核对完成")
+            return result
         target_date = get_target_date(args.date)
         keywords = [args.keyword] if args.keyword else DEFAULT_KEYWORDS
         run = stage_run(target_date) if TOPIC in keywords else None
@@ -547,6 +602,7 @@ def main():
             filename = f"{target_date}_{keyword}_scored.json"
             filepath = os.path.join("output", target_date, filename)
             if not os.path.exists(filepath):
+                write_log("[TOPIC_MISSING] " + json.dumps(keyword, ensure_ascii=False))
                 print(f"文件不存在，跳过: {filepath}")
                 continue
             try:

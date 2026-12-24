@@ -26,9 +26,15 @@ from news_business_type_utils import (
 admin_bp = Blueprint("admin", __name__, url_prefix="/admin")
 auth = HTTPBasicAuth()
 
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "changeme")
-users = {ADMIN_USERNAME: generate_password_hash(ADMIN_PASSWORD)}
+def configured_users():
+    username = os.getenv("ADMIN_USERNAME", "admin")
+    password = os.getenv("ADMIN_PASSWORD", "")
+    if not username.strip() or not password.strip() or password.strip() == "changeme":
+        return {}
+    return {username: generate_password_hash(password)}
+
+
+users = configured_users()
 
 
 @auth.verify_password
@@ -328,6 +334,10 @@ def start_run():
 
 @admin_bp.route("/runs/<date>/log")
 def run_log(date):
+    try:
+        validate_date(date)
+    except ConfigError:
+        abort(404)
     log_lines = run_mgr.get_log(date)
     return render_template("admin/run_log.html", date=date, log_lines=log_lines)
 

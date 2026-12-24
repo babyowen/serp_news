@@ -493,3 +493,65 @@ def test_20_prompts_stay_pinned_while_models_come_from_environment(ctx):
             assert arguments["timeout"] == 60 and arguments["stream"] is False
             assert ("temperature" not in arguments) if call is summary.call_llm else arguments["temperature"] == 0.2
     assert get_snapshot().token == pinned.token
+
+
+@pytest.mark.parametrize("verb", ["GET", "HEAD"])
+def test_no_raw_output_and_authenticated_logs(ctx, web, monkeypatch, verb):
+    import run_manager
+    from routes import views
+    folder = ctx.root / "output"
+    day = "2099-01-02"
+    dated = folder / day
+    (dated / "diagnostics").mkdir(parents=True)
+    monkeypatch.setattr(views, "OUTPUT_DIR", str(folder))
+    monkeypatch.setattr(run_manager, "OUTPUT_DIR", str(folder))
+    marker = "INTERNAL_LOG_ONLY"
+    paths = ["error_log.txt", "run_log.txt", "run_status.json", day + "/run_20990103_003000.log",
+             day + "/diagnostics/wechat_collection.json", day + "/diagnostics/government_affairs_fetch.json",
+             day + "/" + day + "_政府基金_scored.json"]
+    for path in paths:
+        (folder / path).write_text(marker)
+        for headers in ({}, web.headers):
+            response = web.client.open("/output/" + path, method=verb, headers=headers)
+            assert response.status_code == 404 and marker.encode() not in response.data
+    page = f"/admin/runs/{day}/log"
+    for headers in ({}, {"Authorization": "Basic " + base64.b64encode(b"wrong:invalid").decode()}):
+        denied = web.client.open(page, method=verb, headers=headers)
+        assert denied.status_code == 401 and marker.encode() not in denied.data
+        assert denied.cache_control.no_store
+    authorized = web.client.open(page, method=verb, headers=web.headers)
+    assert authorized.status_code == 200 and authorized.cache_control.no_store
+    if verb == "GET":
+        assert marker.encode() in authorized.data
+    assert web.client.get("/admin/runs/bad-date/log", headers=web.headers).status_code == 404
+
+
+def test_public_view_projects_only_dated_news(ctx, web, monkeypatch):
+    from routes import views
+    folder = ctx.root / "output"
+    monkeypatch.setattr(views, "OUTPUT_DIR", str(folder))
+    day = "2099-01-02"
+    dated = folder / day
+    dated.mkdir(parents=True)
+    data = [{"title":"公开标题","content":"原始正文","link":"https://example.test/","score":3}]
+    (dated / f"{day}_政府基金_scored.json").write_text(json.dumps(data))
+    (dated / "private_status.json").write_text('[{"title":"SHOULD_NOT_RENDER"}]')
+    (dated / f"{day}_alias.json").symlink_to(dated / "private_status.json")
+    (folder / "2099-01-03").symlink_to(dated, target_is_directory=True)
+    assert web.client.get("/date/2099-01-03").status_code == 404
+    assert web.client.get("/date/diagnostics").status_code == 404
+    page = web.client.get("/date/" + day)
+    assert page.status_code == 200 and b"alias" not in page.data and b"status" not in page.data
+    result = web.client.get("/date/" + day, query_string={"keyword":"政府基金"})
+    assert result.status_code == 200 and "公开标题" in result.get_data(as_text=True)
+    assert "原始正文" not in result.get_data(as_text=True)
+
+
+@pytest.mark.parametrize("password", [None, "", "  ", "changeme"])
+def test_no_fallback_admin_password(monkeypatch, password):
+    from routes import admin
+    if password is None:
+        monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    else:
+        monkeypatch.setenv("ADMIN_PASSWORD", password)
+    assert admin.configured_users() == {}

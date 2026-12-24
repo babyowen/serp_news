@@ -75,3 +75,43 @@ def test_summary_final_failure_and_short_content(tmp_path,monkeypatch,length,ans
     assert (len(cursor.written)==1) is want
     if length==500: assert cursor.written==["文"*500]
     assert "score>=3" in cursor.queries[0][0] and cursor.queries[0][1][-1]==TOPIC
+
+
+@pytest.mark.parametrize("answers, expected", [
+    ([None, None, None], False), ([None, None, "第三次成功"], True),
+    (["   ", None, None], False),
+])
+def test_regular_summary_persisted_result(tmp_path, monkeypatch, answers, expected):
+    monkeypatch.chdir(tmp_path)
+    Path("output").mkdir()
+    cursor = SummaryCursor("文"*501)
+    cursor.rows = [(42, "标题", "文"*501, "烟草服务银行", "来源", "url", "api")]
+    conn = Mock()
+    conn.cursor.return_value = cursor
+    monkeypatch.setattr(summary, "get_conn", lambda: conn)
+    monkeypatch.setattr(summary, "prepare_batch", lambda *a: (None, [TOPIC, "烟草服务银行"]))
+    monkeypatch.setattr(summary, "table_has_region_column", lambda *a: False)
+    monkeypatch.setattr(summary, "table_has_business_types_column", lambda *a: False)
+    monkeypatch.setattr(summary.time, "sleep", lambda _: None)
+    queue = iter(answers)
+    monkeypatch.setattr(summary, "call_llm", lambda *a, **k: next(queue))
+    monkeypatch.setattr(sys, "argv", ["news_item_summarizer.py", "2099-01-01"])
+    assert summary.main() is expected
+    assert cursor.written == (["第三次成功"] if expected else [])
+
+
+def test_search_log_distinguishes_empty_from_failed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUN_LOG_PATH", str(tmp_path / "run.log"))
+    monkeypatch.setattr(main,"SEARCH_KEYWORDS",{"政府基金":["一","二"]})
+    def fetch(cmd, *args, **kwargs):
+        argv = shlex.split(cmd)
+        if argv[2]=="一":
+            return False
+        Path(argv[-1]).write_text("[]")
+        return True
+    Path("output/2099-01-01").mkdir(parents=True)
+    monkeypatch.setattr(main, "safe_subprocess_run", fetch)
+    main.execute_news_fetching("2099-01-01","政府基金")
+    event = json.loads(Path("run.log").read_text().split(" ",1)[1])
+    assert event == dict(topic="政府基金", collected=0, terms=2, completed=1)

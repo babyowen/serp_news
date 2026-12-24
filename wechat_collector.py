@@ -240,10 +240,13 @@ def _history_article(item, account, target_date):
         raise CollectionError("历史列表条目格式异常")
     link, title = item.get("url"), item.get("title")
     identity = _article_identity(link)
-    if (not identity or identity[0] != account["biz"]
-            or any(str(item[key]) != identifier for key, identifier in
-                   zip(("biz", "appmsgid", "position"), identity) if key in item)):
+    if not identity:
+        raise CollectionError("历史列表文章身份与注册账号不符（链接标识缺失或格式异常）")
+    if identity[0] != account["biz"]:
         raise CollectionError("历史列表文章身份与注册账号不符")
+    for key, identifier in zip(("biz", "appmsgid", "position"), identity):
+        if key in item and str(item[key]) != identifier:
+            raise CollectionError(f"历史列表文章身份与注册账号不符（{key}与链接冲突）")
     if not isinstance(title, str) or not title.strip():
         raise CollectionError("历史列表文章缺少标题")
     evidence, instant = _publication(item, ("post_time", "post_time_str"), "wechat_history")
@@ -556,13 +559,38 @@ def _account_report(account, journal, key, state):
     return report, articles
 
 
-def _collect_locked(target_date, registry, registry_sha256, client, directory, configuration_error=None):
+def _collect_locked(target_date, registry, registry_sha256, client, directory, configuration_error=None,
+                    *, retry_failed=False):
     journal = _CollectionState(directory / "wechat_collection_state.json", target_date)
+    retry_ids = None
+    if retry_failed:
+        original = json.loads((directory / "wechat_collection.json").read_text(encoding="utf-8"))
+        enabled = [a for a in registry["accounts"] if a["enabled"]]
+        saved = {a["ghid"]: a for a in original["accounts"]}
+        if (original["date"] != target_date or original["registry_sha256"] != registry_sha256
+                or len(saved) != len(original["accounts"]) or set(saved) != {a["ghid"] for a in enabled}):
+            raise ValueError("补采前必须核对原始账号清单")
+        retry_ids = set()
+        for account in enabled:
+            key = f"{account['ghid']}/{account['biz']}"
+            state = journal.accounts.get(key)
+            prev = saved[account["ghid"]]
+            if not state or len(state["articles"]) != prev["count"]:
+                raise ValueError("官微检查点与原报告不一致，停止补采")
+            if prev["status"] == "failed":
+                retry_ids.add(account["ghid"])
+            elif prev["status"] not in {"ok", "empty"} or not state["list_done"]:
+                raise ValueError("原报告与已完成账号不一致")
+        if not retry_ids:
+            return original
     accounts, articles = [], []
     for account in registry["accounts"]:
         if not account["enabled"]:
             continue
-        if configuration_error is None:
+        if retry_ids is not None and account["ghid"] not in retry_ids:
+            key, state = journal.account(account)
+            summary, rows = _account_report(account, journal, key, state)
+        elif configuration_error is None:
             summary, rows = _collect_account(client, journal, account)
         else:
             key, state = journal.account(account)
@@ -584,7 +612,7 @@ def _collect_locked(target_date, registry, registry_sha256, client, directory, c
     return report
 
 
-def collect_wechat(target_date, *, registry_path=None, client=None, output_root="output"):
+def collect_wechat(target_date, *, registry_path=None, client=None, output_root="output", retry_failed=False):
     """Return the daily report. An injected client implements post_history, fetch_body_html and article_detail."""
     if date.fromisoformat(target_date).isoformat() != target_date:
         raise ValueError("业务日须为 YYYY-MM-DD")
@@ -596,11 +624,11 @@ def collect_wechat(target_date, *, registry_path=None, client=None, output_root=
     with (directory / ".wechat_collection.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if client is not None:
-            return _collect_locked(target_date, registry, registry_sha256, client, directory)
+            return _collect_locked(target_date, registry, registry_sha256, client, directory, retry_failed=retry_failed)
         with requests.Session() as session:
             client = _WechatClient(session)
             return _collect_locked(target_date, registry, registry_sha256, client, directory,
-                                   configuration_error=client.configuration_error())
+                                   configuration_error=client.configuration_error(), retry_failed=retry_failed)
 
 
 def main():
@@ -608,10 +636,11 @@ def main():
 
     parser = argparse.ArgumentParser(description="采集指定北京时间业务日的机关事务官微文章")
     parser.add_argument("date", metavar="YYYY-MM-DD")
+    parser.add_argument("--retry-failed", action="store_true", help="只补采原报告中的失败账号")
     args = parser.parse_args()
     try:
         load_environment()
-        report = collect_wechat(args.date)
+        report = collect_wechat(args.date, retry_failed=True) if args.retry_failed else collect_wechat(args.date)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"官微采集失败：{exc}\n")
     summary = {key: report[key] for key in ("date", "complete", "collected_count", "reused_count",

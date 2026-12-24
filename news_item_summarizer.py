@@ -94,14 +94,14 @@ def log_run(date, table_name, total, success, fail, skip):
 
 def update_summary_fields(cur, table_name, rid, summary, region, business_types):
     cur.execute(
-        f"UPDATE {table_name} SET short_summary=%s, region=%s, business_types=%s WHERE id=%s",
+        f"UPDATE {table_name} SET short_summary=%s, region=%s, business_types=%s WHERE id=%s AND TRIM(COALESCE(short_summary,''))=''",
         (summary, region, json.dumps(business_types, ensure_ascii=False), rid),
     )
 
 
 def update_summary_only(cur, table_name, rid, summary):
     cur.execute(
-        f"UPDATE {table_name} SET short_summary=%s WHERE id=%s",
+        f"UPDATE {table_name} SET short_summary=%s WHERE id=%s AND TRIM(COALESCE(short_summary,''))=''",
         (summary, rid),
     )
 
@@ -187,7 +187,7 @@ class WechatSummaryEvidence:
 
     def update_summary(self, cur, table, rid, summary, *, method):
         cur.execute(f"UPDATE {table} SET short_summary=%s WHERE id=%s "
-                    "AND (short_summary IS NULL OR short_summary='')", (summary, rid))
+                    "AND TRIM(COALESCE(short_summary,''))=''", (summary, rid))
         self.record(rid, "succeeded" if cur.rowcount == 1 else "pending", method=method)
 
     def record(self, rid, status, *, method=None):
@@ -236,7 +236,7 @@ def main():
         aliases = load_business_type_aliases(cur, table_name) if gjj_annotation_ready else {}
         business_type_catalog = build_business_type_catalog(cur, table_name, aliases) if gjj_annotation_ready else {}
 
-        sql = f"SELECT id, title, content, keyword, source, link, sourceapi FROM {table_name} WHERE fetchdate=%s AND score>=3 AND (short_summary IS NULL OR short_summary='')"
+        sql = f"SELECT id, title, content, keyword, source, link, sourceapi FROM {table_name} WHERE fetchdate=%s AND score>=3 AND TRIM(COALESCE(short_summary,''))=''"
         # Scope the database work to the same topics whose revision was pinned.
         # Historical rows for removed/unbound topics require an explicit run.
         # Using another revision in this directory requires per-topic resumes;
@@ -330,7 +330,7 @@ def main():
                         "keyword": keyword, "source": source, "link": link, "sourceapi": sourceapi})
                     region = None
                     business_types = []
-                if summary:
+                if summary and summary.strip():
                     backoffs = [1, 2, 4]
                     done = False
                     for i in range(len(backoffs) + 1):
@@ -376,12 +376,22 @@ def main():
             cycles += 1
             if cycles >= 3:
                 break
+        # Check persisted results after all retries, including ordinary topics.
+        # The last SELECT already proves completeness if it returned no rows.
+        if rows:
+            conn.ping(reconnect=True)
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+        remaining = {}
+        for _, _, content, keyword, *_ in rows:
+            if content and str(content).strip():
+                remaining[keyword] = remaining.get(keyword, 0) + 1
         log_run(date, table_name, total, success, fail, skip)
         if TOPIC in batch_keywords:
             safe_print(f"[GOV_SUMMARY] 最终成功 {gov_total-len(gov_pending)} 最终失败 {len(gov_pending)}")
         evidence_complete = evidence.save() if evidence else True
-        complete = not gov_pending and evidence_complete
-        log_script_complete("news_item_summarizer.py", success=complete, message=f"抓取日期 {date} 完成: 成功{success} 失败尝试{fail} 跳过{skip}；机关事务最终失败{len(gov_pending)}")
+        complete = not remaining and not gov_pending and evidence_complete
+        log_script_complete("news_item_summarizer.py", success=complete, message=f"抓取日期 {date} 完成: 成功{success} 失败尝试{fail} 跳过{skip}；机关事务最终失败{len(gov_pending)}；各主题仍缺摘要{json.dumps(remaining, ensure_ascii=False)}")
         return complete
     except Exception as e:
         if evidence:

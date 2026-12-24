@@ -128,6 +128,7 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
     
     print(f"[INFO] [步骤1] 抓取API: {main_kw}")
     all_news = []
+    completed_terms = 0
     
     for search_kw in SEARCH_KEYWORDS[main_kw]:
         # 调用采集脚本，采集结果临时存储
@@ -156,6 +157,7 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
                     item['main_keyword'] = main_kw
                     item['keyword'] = main_kw  # 确保keyword字段为主关键词
                 all_news.extend(news_list)
+                completed_terms += 1
             except Exception as e:
                 error_handler = ErrorHandler()
                 error_handler.log_error(
@@ -187,6 +189,11 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
         os.makedirs(f"output/{date}", exist_ok=True)
         with open(merged_file, 'w', encoding='utf-8') as f:
             json.dump(deduped_news, f, ensure_ascii=False, indent=2)
+        with open(_run_log_path(), "a", encoding="utf-8") as log:
+            log.write("[TOPIC_FETCH] " + json.dumps(dict(
+                topic=main_kw, collected=len(deduped_news),
+                terms=len(SEARCH_KEYWORDS[main_kw]), completed=completed_terms,
+            ), ensure_ascii=False) + "\n")
         print(f"[INFO] 合并去重后已保存: {merged_file}，数量：{len(deduped_news)}")
         return True
     except Exception as e:
