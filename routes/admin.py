@@ -7,7 +7,8 @@ from pathlib import Path
 from flask import render_template, request, redirect, url_for, flash, Blueprint, Response, session, abort
 from flask_httpauth import HTTPBasicAuth
 from werkzeug.security import check_password_hash, generate_password_hash
-from config_manager import read_keywords, edit_keywords, read_model_config
+from config_manager import (read_keywords, edit_keywords, read_model_config,
+                            protected_topics, changes_protected_rules)
 from config_schema import ConfigError, ConfigConflict, differences
 from batch_config import validate_date
 from runtime_config import get_snapshot, get_store, child_environment
@@ -47,6 +48,14 @@ def verify_password(username, password):
 @admin_bp.before_request
 @auth.login_required
 def login_required():
+    # The production reverse proxy always adds these headers. With the
+    # development password, allow scoring pages only on a direct loopback
+    # connection (including a local SSH forward), never through the proxy.
+    if (request.endpoint in {"admin.scoring", "admin.scoring_prompts", "admin.scoring_reviews"}
+            and not users
+            and (request.remote_addr not in ("127.0.0.1", "::1")
+                 or any(h in request.headers for h in ("X-Real-IP", "X-Forwarded-For", "X-Forwarded-Proto")))):
+        abort(403)
     # Authenticate before accepting or issuing a CSRF token. Protect new unsafe
     # admin endpoints by default instead of maintaining a path allowlist.
     if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -69,9 +78,15 @@ run_mgr = RunManager()
 @admin_bp.route("/keywords", methods=["GET", "POST"])
 def keywords():
     snapshot = get_snapshot()
+    locked = protected_topics(snapshot.document)
     if request.method == "POST":
         try:
             main_kw = request.form.get("main_keyword", "").strip()
+            old_kw = request.form.get("old_keyword")
+            if request.form.get("config_version") != snapshot.token:
+                raise ConfigConflict("配置已被其他操作修改，请刷新并比较差异后重新提交")
+            if request.form.get("action") == "edit" and old_kw in locked and main_kw != old_kw:
+                return "此专题已绑定评分规则，网页不能移动绑定。仍可编辑检索词。", 403
             terms = [term.strip() for term in request.form.get("search_keywords", "").split(",") if term.strip()]
             edit_keywords(request.form.get("action"), main_kw, terms,
                           request.form.get("config_version"), request.form.get("old_keyword"))
@@ -79,8 +94,72 @@ def keywords():
             return redirect(url_for("admin.keywords"))
         except ConfigError as exc:
             flash(str(exc), "danger")
-            return render_template("admin/keywords.html", keywords=read_keywords(), config_version=snapshot.token), (409 if isinstance(exc, ConfigConflict) else 400)
-    return render_template("admin/keywords.html", keywords=read_keywords(), config_version=snapshot.token)
+            return render_template("admin/keywords.html", keywords=read_keywords(), config_version=snapshot.token,
+                                   locked=locked), (409 if isinstance(exc, ConfigConflict) else 400)
+    return render_template("admin/keywords.html", keywords=read_keywords(), config_version=snapshot.token,
+                           locked=locked)
+
+
+@admin_bp.route("/scoring")
+def scoring():
+    from run_manager import OUTPUT_DIR
+    from scoring_quality.dashboard import dashboard
+    from scoring_quality.sampling import yesterday
+    import scoring_policy
+
+    day = request.args.get("day", yesterday())
+    snapshot = get_snapshot()
+    topic = request.args.get("topic", "")
+    if topic and topic not in snapshot.document["settings"]["SEARCH_KEYWORDS"]:
+        abort(404)
+    try:
+        validate_date(day)
+    except ConfigError:
+        abort(400)
+    data = dashboard(Path(OUTPUT_DIR), day, snapshot, get_store(), topic)
+    return render_template("admin/scoring.html", policy=scoring_policy.RULE, **data)
+
+
+@admin_bp.get("/scoring/prompts")
+def scoring_prompts():
+    from scoring_quality.trials import comparison_page
+    from scoring_quality.dashboard import safe_link
+    try:
+        view = comparison_page(get_snapshot(), request.args.get("topic"))
+    except KeyError:
+        abort(404)
+    return render_template("admin/scoring_prompts.html", safe_link=safe_link, **view)
+
+
+@admin_bp.route("/scoring/reviews")
+def scoring_reviews():
+    from scoring_quality.review import comparison, load_day, review_path
+    from scoring_quality.sampling import yesterday
+    from scoring_quality.dashboard import safe_link
+
+    store = get_store()
+    directory = review_path(store, yesterday()).parent
+    days = sorted({p.stem for p in directory.glob("????-??-??.*")
+                   if p.suffix in {".json", ".waiting"}}, reverse=True)
+    day = request.args.get("day", days[0] if days else yesterday())
+    try:
+        validate_date(day)
+    except ConfigError:
+        abort(400)
+    state = load_day(store, day)
+    pending = directory / (day + ".waiting")
+    waiting = {}
+    if not state:
+        try:
+            waiting = json.loads(pending.read_text(encoding="utf-8"))["waiting"]
+        except FileNotFoundError:
+            pass
+    calls = [] if not state else [r for r in [*state["results"].values(),
+                                            *(h["result"] for h in state["history"])] if r.get("called")]
+    tokens = sum(r["tokens"] for r in calls) if all(type(r.get("tokens")) is int for r in calls) else None
+    return render_template("admin/scoring_reviews.html", report=comparison(state) if state else {},
+                           state=state, day=day, days=days, safe_link=safe_link, waiting=waiting,
+                           calls=len(calls), tokens=tokens)
 
 
 @admin_bp.route("/models")
@@ -173,7 +252,8 @@ def config_history():
         changes = differences(snapshot.document, candidate.document)
     return render_template("admin/config_history.html", current=snapshot.summary(),
                            history=get_store().history(at_version=snapshot.token), candidate=candidate.summary() if candidate else None,
-                           changes=changes)
+                           changes=changes, protected=candidate and changes_protected_rules(
+                               snapshot.document, candidate.document))
 
 
 @admin_bp.route("/config-export")
@@ -186,8 +266,14 @@ def config_export():
 @admin_bp.route("/config-restore", methods=["POST"])
 def config_restore():
     try:
-        get_store().restore(request.form.get("version"), request.form.get("config_version"),
-                            request.form.get("note", "恢复历史配置"))
+        store = get_store()
+        active = get_snapshot()
+        if request.form.get("config_version") != active.token:
+            raise ConfigConflict("配置已变更，请刷新后重新比较")
+        candidate = store.read(request.form.get("version") or "")
+        if changes_protected_rules(active.document, candidate.document):
+            return "此版本会改变提示词或评分绑定，网页仅支持查看差异。", 403
+        store.restore(candidate.token, active.token, request.form.get("note", "恢复历史配置"))
         flash("已恢复为一个新版本，原有历史完整保留。", "success")
         return redirect(url_for("admin.config_history"))
     except ConfigError as exc:

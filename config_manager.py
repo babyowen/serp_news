@@ -4,6 +4,19 @@ from llm_settings import all_stage_settings
 from runtime_config import get_snapshot, get_store
 
 
+def protected_topics(document):
+    return set(document["keyword_prompt_ids"]) | {
+        rule["main_keyword"] for rule in document["settings"]["NEWS_RULE_BASED_SCORING"]
+    }
+
+
+def changes_protected_rules(current, candidate):
+    return (current["prompts"] != candidate["prompts"]
+            or current["keyword_prompt_ids"] != candidate["keyword_prompt_ids"]
+            or current["settings"]["NEWS_RULE_BASED_SCORING"]
+            != candidate["settings"]["NEWS_RULE_BASED_SCORING"])
+
+
 def read_keywords():
     return get_snapshot().document["settings"]["SEARCH_KEYWORDS"]
 

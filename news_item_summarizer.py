@@ -247,21 +247,27 @@ def main():
         cur.execute(sql, tuple(params))
         initial_rows = cur.fetchall()
         gov_pending = {rid for rid, title, content, keyword, source, link, sourceapi in initial_rows
-                       if keyword == TOPIC and content and str(content).strip()}
+                       if keyword == TOPIC and content and str(content).strip()
+                       and not body_rejection_reason(content, title)}
         gov_total = len(gov_pending)
         total = len(initial_rows)
         success = 0
         fail = 0
         skip = 0
+        rejected = set()
         cycles = 0
         while True:
             conn.ping(reconnect=True)
             cur.execute(sql, tuple(params))
             rows = cur.fetchall()
+            rows = [row for row in rows if row[0] not in rejected]
             if not rows:
                 break
             for rid, title, content, keyword, source, link, sourceapi in rows:
-                if not content or not str(content).strip() or body_rejection_reason(content, title):
+                reason = body_rejection_reason(content, title) if (content or "").strip() else "empty"
+                if reason:
+                    safe_print(f"[摘要跳过] id={rid} 正文不足 reason={reason}")
+                    rejected.add(rid)
                     skip += 1
                     continue
                 text = str(content).strip()
@@ -330,6 +336,13 @@ def main():
                         "keyword": keyword, "source": source, "link": link, "sourceapi": sourceapi})
                     region = None
                     business_types = []
+                # Check the actual model output too, including combined housing summaries.
+                # A verification page must never become the stored abstract.
+                reason = body_rejection_reason(summary, title)
+                if reason:
+                    safe_print(f"[摘要拒写] id={rid} reason={reason}")
+                    rejected.add(rid)
+                    summary = None
                 if summary and summary.strip():
                     backoffs = [1, 2, 4]
                     done = False
@@ -378,7 +391,7 @@ def main():
                 break
         # Check persisted results after all retries, including ordinary topics.
         # The last SELECT already proves completeness if it returned no rows.
-        if rows:
+        if rows or rejected:
             conn.ping(reconnect=True)
             cur.execute(sql, tuple(params))
             rows = cur.fetchall()

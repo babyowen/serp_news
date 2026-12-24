@@ -374,6 +374,8 @@ def main(date=None, keyword=None, adopt_existing_config=False, config_revision=N
         os.makedirs(os.path.dirname(batch_log_path), exist_ok=True)
         with open(batch_log_path, "w", encoding="utf-8") as f:
             f.write(f"[CONFIG] version={snapshot.token} sha256={snapshot.sha256}\n")
+            if not keyword:
+                f.write("[SCORING_BATCH] started\n")
         print(f"[INFO] 本次运行批次: {run_id}，日志文件: {batch_log_path}")
         print(f"[INFO] 本次批量处理主关键词: {active_keywords}")
         
@@ -437,6 +439,9 @@ def main(date=None, keyword=None, adopt_existing_config=False, config_revision=N
             score_success, score_failed = execute_scoring_concurrent(date, active_keywords, max_workers=3)
         
         print(f"\n[统计] 步骤3完成统计：成功 {score_success}，失败 {score_failed}")
+        if not keyword:
+            with open(batch_log_path, "a", encoding="utf-8") as f:
+                f.write(f"[SCORING_BATCH] finished failures={score_failed}\n")
         
         print("[INFO] 全部关键词处理完成。")
 
