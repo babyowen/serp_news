@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}评分提示词对照{% endblock %}
+{% block content %}
+<style>
+.prompts-view .rule-text{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.8;font-size:.92rem;max-height:32rem;margin:0}
+.prompts-view .new-rule{border-top:3px solid #287868}
+.prompts-view .old-rule{border-top:3px solid #7084a3}
+.prompts-view .scores{min-width:39rem}
+.prompts-view .scores th{white-space:nowrap}
+.prompts-view .scores td{vertical-align:middle}
+.prompts-view .scores td:first-child{width:56%}
+.prompts-view .delta{color:#08624d;font-weight:600;background:#e4f5ed}
+.prompts-view nav a{border-radius:1.3rem}
+.prompts-view .addition{white-space:pre-wrap;line-height:1.85;border-left:3px solid #287868;background:#f1faf6;padding:1rem}
+.prompts-view .original{max-height:none}
+</style>
+<section class="prompts-view">
+<header class="d-flex justify-content-between flex-wrap gap-2 align-items-center mb-3">
+ <div><h4 class="mb-1">评分提示词对照 <span class="badge text-bg-light fs-6"><i class="bi bi-lock"></i> 只读</span></h4>
+ <div class="small text-muted">{{ '生产快照' if production else ('评测快照' if snapshot_only else '当前运行环境') }} · 版本 {{ base.version.split(':')[-1] }} · {{ base.model }}{% if snapshot_only %} · 采集于 {{ base.checked[:10] }}{% endif %}</div></div>
+ <a href="{{ url_for('admin.scoring') }}">查看日常评分</a>
+</header>
+<nav class="d-flex flex-wrap gap-2 mb-3" aria-label="主关键词">
+{% for name in topics %}
+<a class="btn btn-sm {{ 'btn-primary' if selected==name else 'btn-outline-secondary' }}" {% if selected==name %}aria-current="page"{% endif %} href="{{ url_for('admin.scoring_prompts',topic=name) }}">{{ name }}</a>
+{% endfor %}
+</nav>
+{% if stale %}<div class="alert alert-warning">{{ stale|join('、') }} 的评测条件已变化或报告不完整，已隐藏过期结果。</div>{% endif %}
+{% if details %}
+<div class="card mb-4">
+ <div class="card-body">
+ <div class="d-flex justify-content-between flex-wrap gap-2"><h5>{{ selected }} · 真实新闻试评分</h5><a href="#results">查看逐篇明细 ↓</a></div>
+ <div class="row g-3 my-1">
+ {% for stat,n in [('完成两版试评',compared),('纠正错判',corrected),('仍未解决',remaining),('新增错判',regressions),('待人工确认',details|selectattr('status','equalto','待人工确认')|list|length),('技术失败',details|length-compared)] %}
+ <div class="col-6 col-md-4 col-lg-2"><div class="text-muted small">{{ stat }}</div><strong class="fs-4">{{ n }}</strong> 篇</div>
+ {% endfor %}</div>
+ <p class="small text-muted mt-3 mb-0">按 4 分门槛核对。只有事先确认过收录标准的稿件参与错判统计，定向选取的样本不能代表全库准确率。</p>
+ </div>
+</div>
+{% endif %}
+{% if not snapshot_only %}
+<div class="card old-rule"><div class="card-header">{{ selected }} · 当前生效　<span class="badge text-bg-secondary">{{ '专属' if specialized else '通用' }}</span></div>
+<div class="card-body"><pre class="rule-text original">{{ prompt }}</pre></div></div>
+{% elif specialized %}
+{% if addition %}
+<div class="card new-rule mb-3"><div class="card-header">{{ selected }} · 拟补充内容　<span class="badge text-bg-light">未发布</span></div>
+<div class="card-body">
+<p>专属原文 {{ prompt|length }} 字全部保留。候选版只在末尾增加以下说明。</p>
+<div class="addition">{{ addition }}</div>
+<details class="mt-3"><summary>查看合并后的候选全文</summary><pre class="rule-text mt-2">{{ candidate }}</pre></details>
+</div></div>
+{% endif %}
+<div class="card old-rule"><div class="card-header">{{ selected }} · 专属提示词原文　<span class="badge text-bg-secondary">{{ '全文保留' if addition else '本轮不修改' }}</span></div>
+<div class="card-body"><pre class="rule-text original">{{ prompt }}</pre></div></div>
+{% else %}
+<div class="row g-3">
+ <div class="col-lg-6"><div class="card old-rule h-100">
+  <div class="card-header">{{ selected }} · {{ '生产快照' if production else ('评测快照' if snapshot_only else '当前生效') }}　<span class="badge text-bg-secondary">{{ '通用' if base.bindings[selected]=='NEWS_SCORE_SYSTEM_MSG' else '专属' }}</span></div>
+  <div class="card-body"><pre class="rule-text">{{ prompt }}</pre></div>
+ </div></div>
+ <div class="col-lg-6"><div class="card new-rule h-100">
+  <div class="card-header">{{ '住房公积金' if selected=='公积金' else selected }} · 专属候选提示词　<span class="badge text-bg-light">未发布</span></div>
+  <div class="card-body"><pre class="rule-text">{{ candidate or '暂无候选版本' }}</pre></div>
+ </div></div>
+</div>
+{% endif %}
+<details class="my-3 card p-3"><summary>共用的时效规则和输入模板 · {{ base.policy_version }}</summary>
+<pre class="rule-text mt-3">{{ base.policy }}
+
+{{ base.prompts.NEWS_SCORE_PROMPT }}</pre></details>
+<section id="results">
+{% if details %}
+<h5 class="mt-4">逐篇对照</h5>
+<p class="small text-muted">历史分来自当日留存记录。基准分和候选分使用同一模型、原文及采集日期重新计算。模型重复判断可能有差异。点击标题查看原文。</p>
+{% for topic in topics %}
+{% set rows=details|selectattr("topic","equalto",topic)|list %}
+{% if rows %}<div class="card mb-3"><div class="card-header">{{ topic }} · {{ rows|length }} 篇</div>
+<div class="table-responsive"><table class="table scores mb-0">
+<thead><tr><th>标题</th><th>历史分</th><th>基准分</th><th>候选分</th><th>门槛判断</th></tr></thead>
+<tbody>{% for r in rows %}
+<tr><td>{% if safe_link(r.url) %}<a href="{{ r.url }}" target="_blank" rel="noopener noreferrer">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}
+<div class="text-muted small">{{ r.day }} · {{ 'DS 试验' if r.source=='deepseek_search' else '原网站' }} · {{ r.reason }}</div></td>
+<td>{{ r.stored if r.stored is number else '—' }}</td><td>{{ r.old if r.old is number else '—' }}</td>
+<td class="{{ 'delta' if r.cross else '' }}">{{ r.new if r.new is number else '—' }}</td>
+<td>{{ r.status }}</td></tr>
+{% endfor %}</tbody></table></div></div>{% endif %}
+{% endfor %}
+{% elif candidate and candidate != prompt %}<p class="text-muted">本页未载入当前候选与生效版的配对评测。不同候选稿之间的抽样对比见独立试评报告。</p>{% endif %}
+{% if previous %}
+<details class="card p-3 my-3"><summary>历史试评 · 早期候选（{{ previous|length }} 篇，已停用）</summary>
+<p class="small text-muted mt-2">以下分数来自旧候选，与当前候选分开保存。旧版结果不能用于本版审批。</p>
+<div class="table-responsive"><table class="table scores mb-0">
+<thead><tr><th>标题</th><th>历史分</th><th>基准分</th><th>旧候选分</th></tr></thead>
+<tbody>{% for r in previous %}
+<tr><td>{% if safe_link(r.url) %}<a href="{{ r.url }}" target="_blank" rel="noopener noreferrer">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}</td>
+<td>{{ r.stored if r.stored is number else '—' }}</td><td>{{ r.old if r.old is number else '—' }}</td><td>{{ r.new if r.new is number else '—' }}</td></tr>
+{% endfor %}</tbody></table></div>
+</details>
+{% endif %}
+</section>
+</section>
+{% endblock %}

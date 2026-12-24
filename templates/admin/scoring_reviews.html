@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}每日复检{% endblock %}
+{% block content %}
+<header class="d-flex justify-content-between flex-wrap gap-2 align-items-center mb-3">
+  <div><h4 class="mb-1">每日复检</h4><a href="{{ url_for('admin.scoring', day=day) }}">核对 {{ day }} 的评分依据</a></div>
+  {% if days %}<form class="d-flex gap-2">
+  <select name="day" class="form-select" aria-label="复检业务日">{% for d in days %}<option {{ 'selected' if day==d else '' }}>{{ d }}</option>{% endfor %}</select>
+  <button class="btn btn-primary text-nowrap">查看</button></form>{% endif %}
+</header>
+{% if waiting %}
+<div class="alert alert-warning">正在等待 {{ day }} 的上游数据。{% for topic,reason in waiting.items() %}{{ topic }} · {{ reason }}　{% endfor %}</div>
+{% elif not state %}
+<div class="alert alert-secondary">未找到 {{ day }} 的复检记录，暂时无法判断评分质量。</div>
+{% else %}
+<p class="small text-muted">全站按原分分组抽查。下列比例只反映可判断样本中的模型分歧，仍需人工核实，不能推算全库准确率。</p>
+<div class="row g-3 mb-3">
+{% for key, label in [('high','疑似误收'),('low','疑似漏选')] %}
+{% set section=report[key] %}{% set c=section.counts %}{% set g=section.group %}
+<div class="col-md-6"><div class="card h-100"><div class="card-body">
+<div class="text-muted mb-1">{{ '原评 4–5 分，复检低于 4 分' if key=='high' else '原评 0–3 分，复检达到 4 分' }}</div>
+<h5>{{ label }}　{% if c['valid'] %}{{ c['cross'] }}/{{ c['valid'] }} · {{ '%.1f'|format(100*c['cross']/c['valid']) }}%{% else %}暂无可判断样本{% endif %}</h5>
+<div class="small">计划 25 篇 · 可选 {{ g.available }} · 实抽 {{ g.picked|length }} · 已完成 {{ c['valid']+c['无法判断'] }} · 待复检 {{ c['等待复检'] }}{% if g.missing %} · 缺 {{ g.missing }} 篇{% endif %}</div>
+{% if key=='low' %}<div class="small">3 分 {{ g.threes }} 篇 · 0–2 分 {{ g.picked|length - g.threes }} 篇</div>{% endif %}
+<div class="small">同侧分差 {{ c['同侧分差'] }} · 一致 {{ c['一致'] }} · 无法判断 {{ c['无法判断'] }} · 技术失败 {{ c['技术失败'] }}</div>
+</div></div></div>
+{% endfor %}</div>
+<p class="small text-muted">{{ state.trigger }}触发 · 开始 {{ state.started }} · 结束 {{ state.ended or '待完成' }}<br>调用 {{ calls }} 次 · Token {{ tokens if tokens is not none else '未知' }} · 费用未知　{% for why,n in state.excluded.items() %}{{ why }} {{ n }}　{% endfor %}</p>
+{% for key,section in report.items() %}
+<div class="card mb-3"><div class="card-header">{{ '原评高分组' if key=='high' else '原评未达门槛组' }}</div>
+<div class="card-body">
+{% for d in section.details %}
+{% set r=d.item.row %}{% set p=r.get('score_evidence') or {} %}{% set u=safe_link(r.link) %}
+<details class="border-bottom py-2 text-break">
+<summary><span class="badge {{ 'text-bg-warning' if d.label.startswith('疑似') else 'text-bg-secondary' }}">{{ d.label }}</span>
+<strong>{{ r.score }} → {{ d.result.score if d.result.score is number else '—' }}</strong>　{{ d.item.topic }} · {{ r.title }}</summary>
+<div class="my-2">{{ d.result.reason or '等待复检' }}</div>
+{% if d.result.evidence %}<blockquote class="border-start border-primary ps-3">{{ d.result.evidence }}</blockquote>{% endif %}
+<div class="small text-muted">{{ r.sourceapi }} · {{ r.search_keyword }} · {{ p.model or '模型未知' }} · {{ p.version or '版本未知' }}
+{% if u %}　<a href="{{ u }}" target="_blank" rel="noopener noreferrer">原文</a>{% endif %}　<a href="{{ url_for('admin.scoring',day=day,topic=d.item.topic) }}#topic">查看专题规则</a></div>
+<details><summary>抽样时保存的正文</summary><p style="white-space:pre-wrap">{{ r.content }}</p></details>
+</details>
+{% else %}该组没有抽到有效评分。{% endfor %}
+</div></div>{% endfor %}
+{% endif %}
+{% endblock %}

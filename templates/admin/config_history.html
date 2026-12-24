@@ -8,7 +8,11 @@
 <div class="card mb-4">
     <div class="card-header">恢复预览：{{ candidate.version }}</div>
     <div class="card-body">
-        <p>恢复会创建新版本，保留已有历史；正在运行的批次继续使用原版本。</p>
+        {% if protected %}
+        <p class="alert alert-warning">此版本涉及提示词或评分绑定变更，仅可查看差异。请通过开发环境单独审核。</p>
+        {% else %}
+        <p>恢复会创建新版本，保留已有历史。正在运行的批次继续使用原版本。</p>
+        {% endif %}
         {% if changes %}
         {% for change in changes %}
         <details class="mb-2"><summary><code>{{ change.path }}</code></summary>
@@ -17,6 +21,7 @@
         </details>
         {% endfor %}
         {% else %}<p>配置内容一致。</p>{% endif %}
+        {% if not protected %}
         <form method="post" action="{{ url_for('admin.config_restore') }}">
             <input type="hidden" name="config_version" value="{{ current.version }}">
             <input type="hidden" name="version" value="{{ candidate.version }}">
@@ -25,6 +30,7 @@
             <input id="restore-note" class="form-control mb-2" name="note" required>
             <button class="btn btn-primary" type="submit">确认恢复为新版本</button>
         </form>
+        {% endif %}
     </div>
 </div>
 {% endif %}

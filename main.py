@@ -128,6 +128,7 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
     
     print(f"[INFO] [步骤1] 抓取API: {main_kw}")
     all_news = []
+    completed_terms = 0
     
     for search_kw in SEARCH_KEYWORDS[main_kw]:
         # 调用采集脚本，采集结果临时存储
@@ -156,6 +157,7 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
                     item['main_keyword'] = main_kw
                     item['keyword'] = main_kw  # 确保keyword字段为主关键词
                 all_news.extend(news_list)
+                completed_terms += 1
             except Exception as e:
                 error_handler = ErrorHandler()
                 error_handler.log_error(
@@ -187,6 +189,11 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
         os.makedirs(f"output/{date}", exist_ok=True)
         with open(merged_file, 'w', encoding='utf-8') as f:
             json.dump(deduped_news, f, ensure_ascii=False, indent=2)
+        with open(_run_log_path(), "a", encoding="utf-8") as log:
+            log.write("[TOPIC_FETCH] " + json.dumps(dict(
+                topic=main_kw, collected=len(deduped_news),
+                terms=len(SEARCH_KEYWORDS[main_kw]), completed=completed_terms,
+            ), ensure_ascii=False) + "\n")
         print(f"[INFO] 合并去重后已保存: {merged_file}，数量：{len(deduped_news)}")
         return True
     except Exception as e:
@@ -367,6 +374,8 @@ def main(date=None, keyword=None, adopt_existing_config=False, config_revision=N
         os.makedirs(os.path.dirname(batch_log_path), exist_ok=True)
         with open(batch_log_path, "w", encoding="utf-8") as f:
             f.write(f"[CONFIG] version={snapshot.token} sha256={snapshot.sha256}\n")
+            if not keyword:
+                f.write("[SCORING_BATCH] started\n")
         print(f"[INFO] 本次运行批次: {run_id}，日志文件: {batch_log_path}")
         print(f"[INFO] 本次批量处理主关键词: {active_keywords}")
         
@@ -430,6 +439,9 @@ def main(date=None, keyword=None, adopt_existing_config=False, config_revision=N
             score_success, score_failed = execute_scoring_concurrent(date, active_keywords, max_workers=3)
         
         print(f"\n[统计] 步骤3完成统计：成功 {score_success}，失败 {score_failed}")
+        if not keyword:
+            with open(batch_log_path, "a", encoding="utf-8") as f:
+                f.write(f"[SCORING_BATCH] finished failures={score_failed}\n")
         
         print("[INFO] 全部关键词处理完成。")
 

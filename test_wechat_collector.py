@@ -635,3 +635,42 @@ def test_wechat_accounts_for_billable_http_errors_before_retry_decision(
     assert report["api_cost"] == report["total_api_cost"] == cost
     if error:
         assert error in report["accounts"][0]["error"]
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("url", "https://example.org/wrong", "链接标识缺失"),
+    ("position", 99, "position与链接冲突"),
+    ("appmsgid", "wrong", "appmsgid与链接冲突"),
+    ("biz", OTHER_BIZ, "biz与链接冲突"),
+])
+def test_identity_rejection_is_specific_and_never_accepts_mismatches(tmp_path, field, value, reason):
+    entry = article(100)
+    entry[field] = value
+    client = Provider({(GOV, ""): [page(entry)]})
+    result = collect(tmp_path, client)
+    assert not result["complete"] and not result["articles"]
+    assert reason in result["accounts"][0]["error"]
+    assert client.calls == [("history", GOV, "")]
+
+
+def test_only_failed_accounts_revisited_and_missing_state_blocks_requests(tmp_path):
+    from wechat_collector import collect_wechat
+    manifest = registry(tmp_path, account(), account(CITY,OTHER_BIZ,"市局"))
+    client = Provider({
+        (GOV,""): [page(article(100))],
+        (CITY,""): [page(article(102),ghid=CITY), page(article(102,biz=OTHER_BIZ),ghid=CITY)],
+    })
+    root = tmp_path/"output"
+    assert not collect(tmp_path, client, manifest)["complete"]
+    client.calls.clear()
+    def retry():
+        return collect_wechat(DAY,registry_path=manifest,client=client,output_root=root,retry_failed=True)
+    recovered=retry()
+    assert recovered["complete"] and len(recovered["articles"])==2
+    assert [c for c in client.calls if c[0]=="history"]==[("history",CITY,"")]
+    client.calls.clear()
+    assert retry()["complete"] and not client.calls
+    (root/DAY/"diagnostics"/"wechat_collection_state.json").unlink()
+    with pytest.raises(ValueError,match="检查点"):
+        retry()
+    assert not client.calls

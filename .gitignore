@@ -42,3 +42,7 @@ output/
 
 # Deploy private (per-server configs, e.g. BaoTa panel auto-generated)
 .htaccess
+
+# Server-only scoring drafts and local calibration rules
+/scoring_quality/calibration.py
+/scoring_quality/candidates/

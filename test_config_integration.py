@@ -53,14 +53,28 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.store.read().token, second.token)
         self.assertEqual((fixtures.ROOT / "config.py").read_bytes(), source_before)
 
-    def test_keyword_rename_preserves_position_and_special_prompt(self):
+    def test_scoring_pages_require_login_and_render_without_private_drafts(self):
+        for suffix, title in [("", "评分管理"), ("/prompts", "评分提示词对照"), ("/reviews", "每日复检")]:
+            with self.subTest(page=suffix):
+                url = "/admin/scoring" + suffix
+                self.assertEqual(self.client.get(url).status_code, 401)
+                page = self.client.get(url, headers=self.headers)
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(title, page.get_data(as_text=True))
+                self.assertTrue(page.cache_control.no_store)
+
+    def test_bound_keyword_rename_is_forbidden_but_terms_are_editable(self):
         data = {"action": "edit", "old_keyword": "养老", "main_keyword": "养老专题", "search_keywords": "养老",
                 "config_version": self.first.token, "config_csrf": self.csrf()}
         result = self.client.post("/admin/keywords", data=data, headers=self.headers)
+        self.assertEqual(result.status_code, 403)
+        self.assertEqual(self.store.read().token, self.first.token)
+        data.update(main_keyword="养老", search_keywords="养老,居家养老")
+        result = self.client.post("/admin/keywords", data=data, headers=self.headers)
         self.assertEqual(result.status_code, 302)
         document = self.store.read().document
-        self.assertEqual(next(iter(document["settings"]["SEARCH_KEYWORDS"])), "养老专题")
-        self.assertEqual(document["keyword_prompt_ids"]["养老专题"], self.document["keyword_prompt_ids"]["养老"])
+        self.assertEqual(document["settings"]["SEARCH_KEYWORDS"]["养老"], ["养老", "居家养老"])
+        self.assertEqual(document["keyword_prompt_ids"]["养老"], self.document["keyword_prompt_ids"]["养老"])
 
     def test_models_and_export_include_archived_prompts_without_credentials(self):
         response = self.client.get("/admin/models", headers=self.headers)
@@ -84,10 +98,17 @@ class IntegrationTests(unittest.TestCase):
         denied = self.client.post("/admin/config-restore", data=data, headers=self.headers)
         self.assertEqual(denied.status_code, 400)
         data["config_csrf"] = self.csrf()
+        blocked = self.client.post("/admin/config-restore", data=data, headers=self.headers)
+        self.assertEqual(blocked.status_code, 403)
+        self.assertEqual(self.store.read().token, second.token)
+        edited = copy.deepcopy(changed)
+        edited["settings"]["SEARCH_KEYWORDS"]["新主题"] = ["新词"]
+        third = self.store.save(edited, second.token, "edit search terms")
+        data.update(version=second.token, config_version=third.token)
         restored = self.client.post("/admin/config-restore", data=data, headers=self.headers)
         self.assertEqual(restored.status_code, 302)
-        self.assertEqual(self.store.read().document, self.document)
-        self.assertEqual(len(self.store.history()), 3)
+        self.assertEqual(self.store.read().document, changed)
+        self.assertEqual(len(self.store.history()), 4)
         history_page = self.client.get("/admin/config-history", headers=self.headers)
         self.assertIn("已恢复为一个新版本".encode(), history_page.data)
 

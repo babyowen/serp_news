@@ -6,7 +6,11 @@
 
 ## 代码更新
 
-在服务器的项目目录执行：
+更新前先检查 `git status --short --untracked-files=all`。如有本地改动或同名未跟踪源码，先在站点外备份并逐文件对比目标提交，保留线上差异。不要强制检出、清空目录或使用带删除选项的镜像同步。
+
+评分对照使用服务器私有的 `scoring_quality/calibration.py` 和 `scoring_quality/candidates/`。它们与 `.env` 一样不入库。更换部署目录时须从受限备份恢复，启用 `SERP_SCORING_PREVIEW` 前核对候选文件。保留站点代理对 `/output` 和子路径的访问限制。管理员未设置独立密码或沿用示例密码时，后台拒绝登录。
+
+工作树核对无误后，在服务器的项目目录执行：
 
 ```bash
 git fetch origin

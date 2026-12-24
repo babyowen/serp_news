@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import time
 from config_schema import ConfigError
+import runtime_config
 from runtime_config import value, model_arguments, model_credentials
+from scoring_quality.evidence import capture
 from topic_config import TOPIC
 from news_freshness import eligible
 from scoring_policy import messages, cap_score
@@ -20,6 +22,7 @@ class ScoreResult:
     attempts: int = 0
     raw_response: str | None = None
     token_usage: dict | None = None
+    evidence: dict | None = None
 
 def parse_government_affairs_score(raw):
     if not isinstance(raw, str) or raw.strip() not in {"0", "1", "2", "3", "4", "5"}:
@@ -60,13 +63,17 @@ def score_result(title, content, keyword, main_keyword, pool, max_retries=3, ret
     reason = body_rejection_reason(content, title)
     if reason:
         return record_result(ScoreResult(None, quality_status(reason) + "_content", reason))
-    prompts = value("KEYWORD_SPECIFIC_SYSTEM_PROMPTS")
-    system = prompts.get(main_keyword or keyword) or value("NEWS_SCORE_SYSTEM_MSG")
+    snapshot = runtime_config.get_snapshot()
+    topic = main_keyword or keyword
+    selected = dict(key=snapshot.document["keyword_prompt_ids"].get(topic, "NEWS_SCORE_SYSTEM_MSG"),
+                    system=value("KEYWORD_SPECIFIC_SYSTEM_PROMPTS").get(topic) or value("NEWS_SCORE_SYSTEM_MSG"),
+                    template=value("NEWS_SCORE_PROMPT"))
     if content is None or not str(content).strip():
         return record_result(ScoreResult(0, "empty_content"))
-    request_messages = messages(system, value("NEWS_SCORE_PROMPT"), title, content, keyword, context,
-                                main_keyword=main_keyword or keyword)
+    request_messages = messages(selected["system"], selected["template"], title, content, keyword,
+                                context, main_keyword=topic)
     params, credentials = model_arguments("scoring"), model_credentials("scoring")
+    evidence = capture(snapshot, selected, topic, keyword, context or {}, params, request_messages, credentials[1])
     for attempt in range(1, max_retries + 1):
         raw = None
         try:
@@ -76,11 +83,13 @@ def score_result(title, content, keyword, main_keyword, pool, max_retries=3, ret
             score = cap_score(parse_government_affairs_score(raw), context)
             usage = getattr(response, "usage", None)
             tokens = {k: getattr(usage, k, None) for k in ("prompt_tokens", "completion_tokens", "total_tokens")} if usage else None
-            result = ScoreResult(score, "ok", attempts=attempt, raw_response=raw, token_usage=tokens)
+            result = ScoreResult(score, "ok", attempts=attempt, raw_response=raw, token_usage=tokens,
+                                 evidence=evidence)
         except Exception as exc:
             code = error_code(exc)
             if code in {"authentication", "quota", "context_limit"} or attempt == max_retries:
-                return record_result(ScoreResult(None, "skipped_context_limit" if code == "context_limit" else "failed", code, attempt, raw))
+                return record_result(ScoreResult(None, "skipped_context_limit" if code == "context_limit" else "failed",
+                                                code, attempt, raw, evidence=evidence))
             time.sleep(retry_interval)
             continue
         # Log I/O failures must not repeat a successful paid request.
@@ -89,7 +98,8 @@ def score_result(title, content, keyword, main_keyword, pool, max_retries=3, ret
 
 def score_fields(result):
     return {"score": result.score, "score_status": result.status,
-            "score_error": result.error_code, "score_attempts": result.attempts}
+            "score_error": result.error_code, "score_attempts": result.attempts,
+            **({"score_evidence": result.evidence} if getattr(result, "evidence", None) else {})}
 
 def context_limit_skipped(row):
     return (row.get("score") is None and row.get("score_status") == "skipped_context_limit"

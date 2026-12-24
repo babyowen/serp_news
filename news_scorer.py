@@ -107,6 +107,8 @@ def batch_score_news(json_path, keyword):
         score = result.score
         news_with_score = dict(news)
         news_with_score.pop("score_source_context", None)
+        news_with_score.pop("score_evidence", None)
+        news_with_score.pop("score_reused", None)
         news_with_score.update(score_fields(result))
         news_with_score.update(score_context_fields(news, keyword))
         from scoring_policy import VERSION
@@ -166,7 +168,7 @@ def _score_row(row, keyword):
 
     result = score_news_result(row.get("title", ""), row.get("content", ""),
                                row.get("search_keyword", keyword), keyword, context=row)
-    fresh = {key: value for key, value in row.items() if key != "score_source_context"}
+    fresh = {key: value for key, value in row.items() if key not in ("score_source_context", "score_evidence", "score_reused")}
     return {**fresh, **score_fields(result), **score_context_fields(row, keyword), "scoring_policy_version": VERSION}
 
 
@@ -185,9 +187,9 @@ def refresh_source_context_scores(path, keyword):
 
 
 def _reuse_score(cached, row):
-    fresh = {key: value for key, value in row.items() if key != "score_source_context"}
+    fresh = {key: value for key, value in row.items() if key not in ("score_source_context", "score_evidence")}
     return {**fresh, **{key: value for key, value in cached.items() if key.startswith("score")
-                      or key == "scoring_policy_version"}}
+                      or key == "scoring_policy_version"}, "score_reused": True}
 
 
 def incremental_score_news(json_path, keyword, run):
@@ -367,10 +369,11 @@ def clean_unicode_for_console(text):
 
 # 主流程入口，支持批量/单条/测试模式
 @with_error_handling("news_scorer.py", "main")
-def main():
+def main(argv=None):
     """主函数：处理新闻评分任务"""
     # 记录脚本开始
-    log_script_start("news_scorer.py", sys.argv[1:])
+    argv = sys.argv[1:] if argv is None else argv
+    log_script_start("news_scorer.py", argv)
     
     error_handler = ErrorHandler()
     success = True
@@ -384,7 +387,7 @@ def main():
         parser.add_argument('--incremental', action='store_true')
         parser.add_argument('--rescore', action='store_true', help='重评模式：只对无分数或0分的条目重新评分')
         parser.add_argument('--adopt-existing-config', action='store_true')
-        args = parser.parse_args()
+        args = parser.parse_args(argv)
 
         if args.test_json:
             # 测试模式

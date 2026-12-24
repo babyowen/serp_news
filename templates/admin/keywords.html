@@ -21,7 +21,7 @@
                 </td>
                 <td>
                     <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#editModal"
-                        data-main="{{ main_kw }}" data-search="{{ search_list | join(', ') }}">
+                        data-main="{{ main_kw }}" data-locked="{{ 1 if main_kw in locked else 0 }}" data-search="{{ search_list | join(', ') }}">
                         <i class="bi bi-pencil"></i> 编辑
                     </button>
                     <form method="post" style="display:inline;" onsubmit="return confirm('确定删除此关键词？')">
@@ -80,6 +80,7 @@
                     <div class="mb-3">
                         <label class="form-label small text-muted">主关键词</label>
                         <input type="text" name="main_keyword" id="edit-main" class="form-control form-control-sm" required>
+                        <small class="text-muted" id="binding-note" hidden>专题已绑定评分规则，网页只可调整检索词。</small>
                     </div>
                     <div class="mb-3">
                         <label class="form-label small text-muted">搜索关键词（逗号分隔）</label>
@@ -100,6 +101,8 @@ document.getElementById('editModal').addEventListener('show.bs.modal', function 
     var btn = event.relatedTarget;
     document.getElementById('edit-old').value = btn.dataset.main;
     document.getElementById('edit-main').value = btn.dataset.main;
+    document.getElementById('edit-main').readOnly = btn.dataset.locked === '1';
+    document.getElementById('binding-note').hidden = btn.dataset.locked !== '1';
     document.getElementById('edit-search').value = btn.dataset.search;
 });
 </script>
