@@ -29,7 +29,7 @@ with patch("db_utils.get_connection", return_value=BootstrapConnection()):
 class FakeCursor:
     def __init__(self):
         self.executed = []
-        self.rows = [("已存在", "https://example.test/existing")]
+        self.rows = [("已存在", "https://example.test/existing", 1)]
 
     def execute(self, sql, params=None):
         self.executed.append((" ".join(sql.split()), params))
@@ -185,7 +185,7 @@ def test_whitespace_duplicate_reuses_existing_row_without_rewriting_history(
     database.rows.append(stored)
     before = copy.deepcopy(database.rows)
     incoming = dict(news(candidate_title, "https://example.test/incoming", keyword),
-                    score=5, content="另一来源自己的正文。", source="候选来源")
+                    score=5, content=stored["content"], source="候选来源")
 
     for _ in range(2):
         result = run([incoming], keyword)
@@ -203,7 +203,7 @@ def test_whitespace_duplicates_within_batch_keep_first_original_and_repeat_idemp
     first = dict(news(" 孙中山\u3000 诞辰纪念活动 ", "https://example.test/first"),
                  source="天津机关事务", score=4)
     second = dict(news("孙中山 诞辰纪念活动", "https://example.test/second"),
-                  source="宁夏机关事务", content="另一来源自己的正文。", score=5)
+                  source="宁夏机关事务", content=first["content"], score=5)
     result = run([first, second], first["keyword"])
     assert result["rows"][first["link"]]["status"] == "inserted"
     assert result["rows"][second["link"]] == {"status": "duplicate", "stored_link": first["link"]}
@@ -297,3 +297,78 @@ def test_no_automatic_replay_when_regular_commit_ack_lost(import_batch, tmp_path
     with pytest.raises(write_to_mysql.CommitUnconfirmed):
         write_to_mysql.import_scored_news_with_retry(path, "养老")
     assert len(db.rows)==1
+
+
+def test_distinct_bodies_same_headline_survive_reimport(import_batch):
+    from test_wechat_pipeline import news
+
+    db, run = import_batch
+    first = news("养老服务通报", "https://example.test/1")
+    second = dict(news("养老 服务通报。", "https://example.test/2"),
+                  content="本市新建社区养老服务中心，下周正式开放。")
+    items = [first, second]
+    for status in ("inserted", "duplicate"):
+        result = run(items, first["keyword"])
+        assert [result["rows"][r["link"]]["status"] for r in items] == [status, status]
+        assert [r["content"] for r in db.rows] == [r["content"] for r in items]
+
+
+@pytest.mark.parametrize("title,left,right", [
+    ("股份公告", "公告编号：2026-001", "公告编号：2026-002"),
+    ("债券发行", "2026年无固定期限资本债券（第一期）", "2026年无固定期限资本债券（第二期）"),
+    ("工作会议", "10月1日，工作会议召开", "11月1日，工作会议召开"),
+    ("寒潮预警", "预计12月1日至3日", "预计12月1日至4日"),
+    ("市场行情", "截至2026年12月1日收盘", "截至2026年12月2日收盘"),
+])
+def test_conflicting_facts_keep_similar_articles_separate(import_batch, title, left, right):
+    from test_wechat_pipeline import news
+
+    db, run = import_batch
+    template = "。本次发布的通报列明了各项业务进度和后续安排，具体情况如下。" + "".join(
+        f"第{i}项材料已经送达各有关部门。" for i in range(20))
+    items = [dict(news(title, f"https://example.test/{i}"), content=lead + template)
+             for i, lead in enumerate([left, right])]
+    run(items, items[0]["keyword"])
+    assert len(db.rows) == 2
+
+
+def test_short_bodies_and_dice_threshold():
+    from news_body_dedup import Body, THRESHOLD
+
+    assert Body.build("标题", "Ａ B。").similarity(Body.build("标题", "ab")) == 1
+    assert Body.build("标题", "甲").similarity(Body.build("标题", "乙")) == 0
+    assert Body.build("标题", "abcdefghi").similarity(Body.build("标题", "bcdefghij")) == THRESHOLD == 0.5
+
+
+def test_duplicate_source_priority_and_exact_url_idempotence(import_batch):
+    from test_wechat_pipeline import news
+
+    db, run = import_batch
+    text = "市级养老服务中心开放预约并公布了最新的服务时间和服务项目。来源：示例日报。"
+    rows = [dict(news("养老服务", f"https://example.test/{i}"), score=score, source=source,
+                 content=text + footer) for i, (score, source, footer) in enumerate([
+                     (2, "示例日报", "相关新闻"), (4, "转载平台", "点击阅读更多"), (4, "示例日报", "")])]
+    result = run(rows, rows[0]["keyword"])
+    assert [r["link"] for r in db.rows] == [rows[2]["link"]]
+    assert {r["stored_link"] for r in result["rows"].values()} == {rows[2]["link"]}
+    before = copy.deepcopy(db.rows)
+    revised = dict(rows[2], title="更新后的标题")
+    receipt = run([revised], revised["keyword"])["rows"][revised["link"]]
+    assert receipt == {"status": "duplicate", "stored_link": revised["link"], "stored_title": "养老服务"}
+    assert db.rows == before
+
+
+def test_history_lookup_chunks_only_needed_bodies():
+    from news_body_dedup import ArticleIndex
+
+    cursor = Mock()
+    cursor.fetchall.side_effect = [
+        [("同一标题", f"url-{i}", i) for i in range(201)] + [("无关", "other", 202)],
+        [], [],
+    ]
+    ArticleIndex(cursor, "scored_news_test", "养老", [({"title": "同一标题", "link": "new"}, "正文")])
+    calls = cursor.execute.call_args_list
+    assert len(calls) == 3
+    assert all(call.args[1][0] == "养老" for call in calls)
+    assert [len(call.args[1]) - 1 for call in calls[1:]] == [200, 1]
+    assert [rid for call in calls[1:] for rid in call.args[1][1:]] == list(range(201))

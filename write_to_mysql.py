@@ -14,6 +14,7 @@ from functools import partial
 from config import DEFAULT_KEYWORDS
 from news_freshness import eligible
 from news_title_key import title_key
+from news_body_dedup import ArticleIndex, preferred_order
 from content_quality import body_rejection_reason
 from topic_config import TOPIC
 from wechat_collector import _article_identity
@@ -135,7 +136,7 @@ def insert_scored_news(json_path, keyword, report=False, *, preview=False, repai
             raise ValueError("补录文件日期、主题或标题链接不完整")
     success, fail, skip = 0, 0, 0
     completed_links, failed_links = set(), set()
-    rows_by_link, titles_to_links = {}, {}
+    rows_by_link = {}
     empty_content_skip = 0
     dup_title_skip = 0
     duplicate_count = 0
@@ -163,44 +164,29 @@ def insert_scored_news(json_path, keyword, report=False, *, preview=False, repai
             raise ValueError("候选存在未完成的评分，停止补录")
         candidate_items.append((item, content))
 
-    existing_title_links = set()
-    existing_titles = set()
-    if candidate_items:
-        cursor.execute(
-            f"SELECT title, link FROM {TABLE_NAME} WHERE keyword=%s",
-            (keyword,)
-        )
-        for title, link in cursor.fetchall():
-            if title is not None:
-                key = title_key(title)
-                existing_titles.add(key)
-                titles_to_links.setdefault(key, link)
-                if link is not None:
-                    existing_title_links.add((key, link))
-
+    candidate_items = preferred_order(candidate_items)
+    index = ArticleIndex(cursor, TABLE_NAME, keyword, candidate_items)
     for item, content in candidate_items:
         title = item.get('title')
         link = item.get('link')
-        key = title_key(title)
-
-        # 仅比较时合并标题空白；原始标题和正文不改写，主关键词之间不合并。
-        if title is not None and link is not None and (key, link) in existing_title_links:
+        match = index.match(title, link, content)
+        if match is not None:
+            stored_title, stored_link = match
+            if stored_link != link:
+                dup_title_skip += 1
+            else:
+                duplicate_count += 1
             skip += 1
-            duplicate_count += 1
             completed_links.add(link)
-            rows_by_link[link] = {"status": "duplicate", "stored_link": link}
-            continue
-
-        # 兜底查重：同一关键词下标题仅空白不同也视为重复（URL可能不同）。
-        if title is not None and key in existing_titles:
-            dup_title_skip += 1
-            completed_links.add(link)
-            rows_by_link[link] = {"status": "duplicate", "stored_link": titles_to_links[key]}
+            receipt = {"status": "duplicate", "stored_link": stored_link}
+            if title_key(stored_title) != title_key(title):
+                receipt["stored_title"] = stored_title
+            if rows_by_link.get(link, {}).get("status") != "inserted":
+                rows_by_link[link] = receipt
             continue
 
         if preview:
-            titles_to_links[key] = link
-            existing_titles.add(key)
+            index.remember(item, content)
             success += 1
             continue
         sql = f'''
@@ -232,11 +218,7 @@ def insert_scored_news(json_path, keyword, report=False, *, preview=False, repai
             success += 1
             completed_links.add(link)
             rows_by_link[link] = {"status": "inserted", "stored_link": link}
-            if title is not None:
-                existing_titles.add(key)
-                titles_to_links[key] = link
-                if link is not None:
-                    existing_title_links.add((key, link))
+            index.remember(item, content)
         except Exception as e:
             # Only statement-local constraint/data failures permit partial commit.
             # Deadlocks, disconnects and other operational errors can invalidate

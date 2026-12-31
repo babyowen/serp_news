@@ -127,7 +127,7 @@ def test_missing_dedicated_mapping_uses_platform_default(topic_runtime, monkeypa
     assert calls == []
 
 def test_db_import_path_updates_null_to_valid_zero(tmp_path, monkeypatch):
-    conn=Mock(); conn.cursor.return_value.fetchall.return_value=[("x","https://a.test")]
+    conn=Mock(); conn.cursor.return_value.fetchall.return_value=[("x","https://a.test",1)]
     conn.cursor.return_value.rowcount = 1
     with patch("db_utils.get_connection",return_value=conn):
         sys.modules.pop("write_to_mysql",None)
