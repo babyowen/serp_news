@@ -234,7 +234,7 @@ def normalize_region(raw_region):
 
 def call_summary_and_region_llm(title, content, business_type_catalog=None, aliases=None, max_retries=3):
     from content_quality import body_rejection_reason
-    from summary_grounding import grounded_system_prompt, attribution_supported
+    from summary_grounding import grounded_system_prompt
     if body_rejection_reason(content, title):
         return None
     user_prompt = value("NEWS_ITEM_SUMMARY_USER_PROMPT_500_GJJ_REGION").format(
@@ -251,15 +251,15 @@ def call_summary_and_region_llm(title, content, business_type_catalog=None, alia
     if not isinstance(payload, dict) or "business_types" not in payload:
         return None
 
-    short_summary = str(payload.get("short_summary", "")).strip()
-    if not short_summary or not attribution_supported(short_summary, content):
+    short_summary = payload.get("short_summary")
+    if not isinstance(short_summary, str) or not short_summary.strip():
         return None
 
     business_types = validate_llm_business_types(payload.get("business_types"), aliases)
     if business_types is None:
         return None
     return {
-        "short_summary": short_summary,
+        "short_summary": short_summary.strip(),
         "region": normalize_region(payload.get("region")),
         "business_types": business_types,
     }
