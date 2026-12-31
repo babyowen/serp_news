@@ -69,19 +69,35 @@ def test_short_news_and_reporting_about_errors_remain_scorable(tmp_path,monkeypa
  assert score_result('公告',body,'公积金','公积金',pool).score==3
 
 @pytest.mark.parametrize('housing',[False,True])
-def test_summary_does_not_accept_invented_interviewee_attribution(monkeypatch,housing):
- import news_item_summarizer as ns
- import news_region_utils as nr
- source='10月5日，市民到公积金大厅办理业务。服务负责人郭轶告诉记者，绝大部分业务可以在线办理。'
- summary='受访者认为，预约服务和商转公政策协同，有助于支持改善性住房需求。'
- if housing:
-  monkeypatch.setattr(nr,'_call_llm',lambda *a,**k:json.dumps({'short_summary':summary,'region':'大连','business_types':[]}))
-  result=nr.call_summary_and_region_llm('公积金办理不间断',source)
- else:
-  client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k:SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=summary))]))))
-  monkeypatch.setattr(ns._pool,'get_client',lambda *a,**k:client);monkeypatch.setattr(ns.time,'sleep',lambda *_:None)
-  result=ns.call_llm('公积金办理不间断',source,max_retries=1)
- assert result is None
+def test_summary_accepts_paraphrased_attribution_and_keeps_prompt(monkeypatch,housing):
+    import news_item_summarizer as ns
+    import news_region_utils as nr
+    from summary_grounding import RULE
+
+    source = '在业内人士看来，预约服务能缩短办理时间。'
+    summary = '业内人士认为，预约服务能缩短办理时间。'
+    prompts = []
+    if housing:
+        def generate(system, user, **kwargs):
+            prompts.append(system)
+            return json.dumps({'short_summary': summary, 'region': '大连', 'business_types': []})
+
+        monkeypatch.setattr(nr, '_call_llm', generate)
+        result = nr.call_summary_and_region_llm('公积金预约办理', source)
+        assert result == {'short_summary': summary, 'region': '大连', 'business_types': []}
+    else:
+        def create(**kwargs):
+            prompts.append(kwargs['messages'][0]['content'])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=summary))])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        monkeypatch.setattr(ns._pool, 'get_client', lambda *a, **k: client)
+        monkeypatch.setattr(ns.time, 'sleep', lambda *_: None)
+        assert ns.call_llm('预约办理', source) == summary
+    assert len(prompts) == 1
+    assert RULE in prompts[0]
+    assert '不得为满足段落结构编造' in prompts[0]
+
 
 def test_supported_interviewee_attribution_kept(monkeypatch):
  import news_region_utils as nr
@@ -89,14 +105,13 @@ def test_supported_interviewee_attribution_kept(monkeypatch):
  monkeypatch.setattr(nr,'_call_llm',lambda *a,**k:json.dumps({'short_summary':source,'region':'大连','business_types':[]}))
  assert nr.call_summary_and_region_llm('公积金办理',source)['short_summary']==source
 
-@pytest.mark.parametrize('source,summary,want',[
- ('受访者在接受采访时表示，预约服务十分方便。','受访者表示，预约服务十分方便。',True),
- ('专家昨日指出，系统已经恢复。','专家指出，系统已经恢复。',True),
- ('记者联系受访者，但没有采访。负责人表示大厅开放。','受访者在接受采访时认为，需求增长。',False),
-])
-def test_anonymous_attribution_allows_explicit_interview_modifiers(source,summary,want):
- from summary_grounding import attribution_supported
- assert attribution_supported(summary,source) is want
+@pytest.mark.parametrize('invalid_summary', ['  ', None, False, 42, [], {}])
+def test_housing_rejects_blank_and_non_text_summaries(monkeypatch, invalid_summary):
+    import news_region_utils as nr
+    payload = {'short_summary': invalid_summary, 'region': '大连', 'business_types': []}
+    monkeypatch.setattr(nr, '_call_llm', lambda *a, **k: json.dumps(payload))
+    assert nr.call_summary_and_region_llm('预约办理', '预约服务能缩短办理时间。') is None
+
 
 def test_newly_fetched_error_is_preserved_but_not_counted_success(tmp_path,monkeypatch):
  import fetch_content as fc

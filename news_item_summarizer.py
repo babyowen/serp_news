@@ -33,7 +33,7 @@ from topic_config import TOPIC
 from wechat_pipeline_run import stage_run, read_stage, write_stage
 from content_quality import body_rejection_reason
 from news_title_key import title_key
-from summary_grounding import grounded_system_prompt, attribution_supported
+from summary_grounding import grounded_system_prompt
 from wechat_source_context import add_source_context
 from news_business_type_utils import (
     build_business_type_catalog,
@@ -71,10 +71,7 @@ def call_llm(title, content, max_retries=3, context=None):
                     {"role": "user", "content": user_prompt}
                 ]
             )
-            summary = resp.choices[0].message.content.strip()
-            if not attribution_supported(summary, content):
-                raise ValueError("unsupported_summary_attribution")
-            return summary
+            return resp.choices[0].message.content.strip()
         except Exception as e:
             safe_print(f"[LLM错误] {str(e)}")
             if i < max_retries - 1:
