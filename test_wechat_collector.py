@@ -95,23 +95,23 @@ def test_wechat_registry_contains_verified_sources_and_excludes_ningbo():
     assert any(a["name"] == "勤惟宁" for a in enabled)
 
 
-def test_wechat_paginates_multi_article_posts_across_beijing_day_boundaries(tmp_path):
+def test_wechat_scans_entire_first_page_across_beijing_day_boundaries(tmp_path):
     midnight, second_midnight = article(100, 1), article(100, 2)
     last_second = article(101, when="end")
-    client = Provider({(GOV, ""): [page(article(102, when="after"), last_second, offset="next", end=0)],
-                       (GOV, "next"): [page(midnight, second_midnight, article(99, when="before"),
-                                            offset="old", end=0)]})
+    client = Provider({(GOV, ""): [page(article(99, when="before"), last_second,
+                                        article(102, when="after"), midnight, second_midnight,
+                                        offset="unused", end=0)]})
     report = collect(tmp_path, client)
     assert report["date"] == DAY
     assert report["complete"]
     assert report["accounts"][0]["status"] == "ok"
     assert report["accounts"][0]["count"] == 3
-    assert report["api_cost"] == report["total_api_cost"] == 0.28
+    assert report["api_cost"] == report["total_api_cost"] == 0.14
     assert {row["wechat_article_id"] for row in report["articles"]} == {
         f"{BIZ}/100/1", f"{BIZ}/100/2", f"{BIZ}/101/1",
     }
     assert [call for call in client.calls if call[0] == "history"] == [
-        ("history", GOV, ""), ("history", GOV, "next"),
+        ("history", GOV, ""),
     ]
     for row in report["articles"]:
         assert (row["keyword"], row["main_keyword"], row["source"], row["search_keyword"]) == (
@@ -144,89 +144,96 @@ def test_wechat_abnormal_page_does_not_fetch_unverified_articles(tmp_path, bad_p
     assert client.calls == [("history", GOV, "")]
 
 
-@pytest.mark.parametrize(("continuation", "titles"), [
-    (page(article(100), offset="cursor", end=0), ["文章100-1"]),
-    (page(article(101), offset="cursor", end=0), ["文章100-1", "文章101-1"]),
-    (page(article(100), offset="different", end=0), ["文章100-1"]),
-])
-def test_wechat_stale_pagination_retains_known_target_articles(tmp_path, continuation, titles):
-    client = Provider({(GOV, ""): [page(article(100), offset="cursor", end=0)],
-                       (GOV, "cursor"): [continuation]})
+@pytest.mark.parametrize("cursor", ["", "next", None])
+def test_pinned_old_article_does_not_stop_scan_or_trigger_pagination(tmp_path, cursor):
+    first, second = article(100), article(101, when="end")
+    client = Provider({(GOV, ""): [page(article(99, when="older"), first, second,
+                                        offset=cursor, end=0)]})
+    report = collect(tmp_path, client)
+    status = report["accounts"][0]
+    assert report["complete"] and status["pages_read"] == 1 and not status["error"]
+    assert report["api_cost"] == 0.14
+    assert client.calls == [("history", GOV, ""), ("http", first["url"]), ("http", second["url"])]
+    assert [r["title"] for r in report["articles"]] == [first["title"], second["title"]]
+    client.calls.clear()
+    assert collect(tmp_path, client)["reused_count"] == 2
+    assert not client.calls
+
+
+def test_only_newer_entries_with_more_history_report_uncertain_coverage(tmp_path):
+    client = Provider({(GOV, ""): [page(article(200, when="after"), end=0, offset="unused")]})
+    report = collect(tmp_path, client)
+    assert not report["complete"] and not report["articles"]
+    assert "仅查首页" in report["accounts"][0]["list_error"]
+    assert client.calls == [("history", GOV, "")]
+
+
+def test_invalid_identity_and_duplicate_recover_only_from_homepage(tmp_path):
+    first, second = article(100), article(101)
+    foreign = article(102, biz=OTHER_BIZ)
+    client = Provider({(GOV, ""): [page(first, foreign, first, article(99, when="older"),
+                                       offset="unused", end=0), page(first, second)]})
+    report = collect(tmp_path, client)
+    assert not report["complete"] and report["api_cost"] == 0.14
+    assert "身份与注册账号不符" in report["accounts"][0]["error"]
+    diag, = report["accounts"][0]["history_diagnostics"]
+    assert diag["duplicates"] == 1 and diag["rejected"] == {"历史列表文章身份与注册账号不符": 1}
+    assert diag["rejected_items"] == [{"position": 2, "reason": "account_biz", "date": DAY,
+                                       "date_relation": "target"}]
+    assert client.calls == [("history", GOV, ""), ("http", first["url"])]
+    client.calls.clear()
+    recovered = collect(tmp_path, client)
+    assert recovered["complete"] and recovered["reused_count"] == 1
+    assert recovered["collected_count"] == 1 and recovered["total_api_cost"] == 0.28
+    assert client.calls == [("history", GOV, ""), ("http", second["url"])]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_copies_never_admitted_until_consistent_target_date(tmp_path, reverse):
+    entries = [article(100), article(100, when="before")]
+    good = article(101)
+    client = Provider({(GOV, ""): [page(*(entries[::-1] if reverse else entries), good),
+                                   page(good), page(entries[0], good)]})
     report = collect(tmp_path, client)
     assert not report["complete"]
-    assert report["accounts"][0]["status"] == "failed"
-    assert [row["title"] for row in report["articles"]] == titles
-    assert report["api_cost"] == 0.28
+    assert [r["title"] for r in report["articles"]] == [good["title"]]
+    assert "同一文章发布时间存在冲突" in report["accounts"][0]["error"]
+    conflicts = report["accounts"][0]["date_conflicts"]
+    assert len(conflicts) == 1 and len(conflicts[0]) == 64
+    absent = collect(tmp_path, client)
+    assert not absent["complete"] and absent["accounts"][0]["date_conflicts"] == conflicts
+    assert client.calls == [("history", GOV, ""), ("http", good["url"]), ("history", GOV, "")]
+    restored = collect(tmp_path, client)
+    assert restored["complete"] and restored["collected_count"] == restored["reused_count"] == 1
+    assert "date_conflicts" not in restored["accounts"][0]
 
 
-def test_wechat_out_of_order_page_keeps_target_articles_and_checks_next_page(tmp_path):
-    current = article(100, when="end")
-    recent = article(101)
-    client = Provider({
-        (GOV, ""): [page(current, recent, article(99, when="older"), article(98, when="before"),
-                         offset="confirm", end=0)],
-        (GOV, "confirm"): [page(article(97, when="older"), offset="unused", end=0)],
-    })
+def test_conflicting_retry_holds_then_reuses_verified_body(tmp_path):
+    first = article(100)
+    client = Provider({(GOV, ""): [page(first, article(101, biz=OTHER_BIZ)),
+                                   page(article(100, when="older")), page(first)]})
+    assert collect(tmp_path, client)["collected_count"] == 1
+    held = collect(tmp_path, client)
+    assert not held["complete"] and not held["articles"]
+    assert held["accounts"][0]["date_conflicts"]
+    restored = collect(tmp_path, client)
+    assert restored["complete"] and restored["reused_count"] == 1
+    assert restored["articles"][0]["content"] == BODY
+    assert client.calls.count(("http", first["url"])) == 1
+
+
+@pytest.mark.parametrize("suffix,reason", [
+    ("&mid=", "duplicate_mid"), ("&idx=1", "duplicate_idx"), ("&__biz=", "duplicate_biz"),
+])
+def test_ambiguous_link_diagnostic_does_not_record_raw_url(tmp_path, suffix, reason):
+    entry = article(100)
+    entry["url"] = entry["url"].split("#")[0] + suffix + "&extra=PRIVATE"
+    client = Provider({(GOV, ""): [page(entry)]})
     report = collect(tmp_path, client)
-    assert report["complete"] and report["api_cost"] == 0.28
-    assert report["accounts"][0]["history_diagnostics"][0]["out_of_order"]
-    assert [row["title"] for row in report["articles"]] == ["文章100-1", "文章101-1"]
-    assert client.calls == [
-        ("history", GOV, ""), ("history", GOV, "confirm"),
-        ("http", current["url"]), ("http", recent["url"]),
-    ]
-
-
-def test_wechat_same_rows_with_new_cursor_stops_without_spending_another_page(tmp_path):
-    entries = [article(100, when="end"), article(101)]
-    client = Provider({
-        (GOV, ""): [page(*entries, offset="duplicate", end=0)],
-        (GOV, "duplicate"): [page(*entries, offset="unused", end=0)],
-    })
-    report = collect(tmp_path, client)
-    assert not report["complete"] and report["api_cost"] == 0.28
-    assert report["accounts"][0]["error"] == "历史列表翻页内容重复"
-    assert report["accounts"][0]["count"] == 2
-
-
-def test_wechat_unconfirmed_order_keeps_articles_and_next_cursor_for_resume(tmp_path):
-    first, second = article(100), article(101)
-    client = Provider({
-        (GOV, ""): [page(article(99, when="before"), first, offset="confirm", end=0)],
-        (GOV, "confirm"): [page(second, offset="resume", end=0)],
-        (GOV, "resume"): [page(article(98, when="before"))],
-    })
-    report = collect(tmp_path, client)
-    assert not report["complete"] and report["api_cost"] == 0.28
-    assert "覆盖未确认" in report["accounts"][0]["error"]
-    assert [row["title"] for row in report["articles"]] == ["文章100-1", "文章101-1"]
-    client.calls.clear()
-    recovered = collect(tmp_path, client)
-    assert recovered["complete"] and recovered["reused_count"] == 2
-    assert client.calls == [("history", GOV, "resume")]
-
-
-def test_wechat_mixed_identity_page_salvages_target_rows_across_pages_and_can_recover(tmp_path):
-    first, second, third = article(100), article(101), article(102)
-    foreign = article(102, biz=OTHER_BIZ)
-    client = Provider({
-        (GOV, ""): [page(first, foreign, first, offset="next", end=0), page(first, third, second)],
-        (GOV, "next"): [page(second)],
-    })
-    report = collect(tmp_path, client)
-    assert not report["complete"] and report["api_cost"] == 0.28
-    assert "身份与注册账号不符" in report["accounts"][0]["error"]
-    assert report["accounts"][0]["history_diagnostics"] == [{
-        "page": 1, "out_of_order": False, "duplicates": 1,
-        "rejected": {"历史列表文章身份与注册账号不符": 1},
-    }]
-    assert [row["title"] for row in report["articles"]] == ["文章100-1", "文章101-1"]
-    assert ("http", foreign["url"]) not in client.calls
-    client.calls.clear()
-    recovered = collect(tmp_path, client)
-    assert recovered["complete"] and recovered["reused_count"] == 2
-    assert recovered["collected_count"] == 1 and recovered["api_cost"] == 0.14
-    assert client.calls == [("history", GOV, ""), ("http", third["url"])]
+    assert not report["complete"] and not report["articles"]
+    assert report["accounts"][0]["history_diagnostics"][0]["rejected_items"][0]["link_problem"] == reason
+    assert "PRIVATE" not in json.dumps(report)
+    assert client.calls == [("history", GOV, "")]
 
 
 @pytest.mark.parametrize(("ending", "status"), [
@@ -269,22 +276,23 @@ def test_wechat_retries_only_failed_account_and_body_and_separates_costs(tmp_pat
     assert not client.calls
 
 
-def test_wechat_completed_pages_resume_from_saved_cursor(tmp_path, no_retry_wait):
-    client = Provider({(GOV, ""): [page(article(100), offset="cursor", end=0)],
-                       (GOV, "cursor"): [{"code": 2003}] * 3 + [page(article(101))]})
+def test_incomplete_legacy_checkpoint_discards_cursor_and_keeps_body(tmp_path):
+    first, second = article(100), article(101)
+    client = Provider({(GOV, ""): [page(first, article(102, biz=OTHER_BIZ)), page(first, second)]})
     report = collect(tmp_path, client)
-    assert not report["complete"]
-    assert report["articles"][0]["content"] == BODY
+    assert not report["complete"] and report["articles"][0]["content"] == BODY
     checkpoint = tmp_path / "output" / DAY / "diagnostics" / "wechat_collection_state.json"
     saved = json.loads(checkpoint.read_text())
     saved_account = saved["accounts"][f"{GOV}/{BIZ}"]
-    for field in ("history_diagnostics", "confirm_history_boundary", "restart_history", "last_page_ids"):
+    saved_account.update(offset="legacy", visited_offsets=["", "cursor"])
+    for field in ("history_diagnostics", "held_articles", "date_conflicts", "last_page_ids"):
         saved_account.pop(field, None)
     checkpoint.write_text(json.dumps(saved))
     client.calls.clear()
     report = collect(tmp_path, client)
-    assert report["complete"] and report["api_cost"] == 0.14
-    assert client.calls == [("history", GOV, "cursor"), ("http", article(101)["url"])]
+    assert report["complete"] and report["api_cost"] == 0.14 and report["total_api_cost"] == 0.28
+    assert report["reused_count"] == 1 and report["accounts"][0]["pages_read"] == 1
+    assert client.calls == [("history", GOV, ""), ("http", second["url"])]
 
 
 @pytest.mark.parametrize(("update", "status"), [

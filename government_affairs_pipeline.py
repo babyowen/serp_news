@@ -44,13 +44,19 @@ def collection_identity(rows):
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def _merge_wechat(rows, report, date):
+def _merge_wechat(rows, report, date, blocked_search_ids=None):
     # Source-specific verification is authoritative, including conflicts. Retain
     # search matches for provenance and to restore them if the source is removed.
     from wechat_collector import _article_identity
 
     if report["date"] != date:
         raise ValueError("WeChat report belongs to another business day")
+    conflicts = {key for account in report["accounts"] for key in account.get("date_conflicts", [])}
+    if conflicts:
+        from wechat_collector import _day_identity
+    if blocked_search_ids is None:
+        blocked_search_ids = set()
+    blocked_search_ids.intersection_update(conflicts)
     articles = {}
     for row in report["articles"]:
         key = _article_identity(row.get("link"))
@@ -61,7 +67,14 @@ def _merge_wechat(rows, report, date):
                    (row.get("wechat_search_matches", []) if row.get("wechat_article_id") else [row])]
     merged = []
     for original in _deduplicate_search(search_rows):
-        matched = articles.get(_article_identity(original.get("link")))
+        key = _article_identity(original.get("link"))
+        if key and conflicts:
+            fingerprint = _day_identity(date, "/".join(key))
+            if fingerprint in conflicts:
+                # Also filter previously cached matches unwrapped from a WeChat row.
+                blocked_search_ids.add(fingerprint)
+                continue
+        matched = articles.get(key)
         if matched is not None:
             matched["wechat_search_matches"].append(original)
         else:
@@ -71,9 +84,11 @@ def _merge_wechat(rows, report, date):
 
 def _save_collection(merged, diagnostic, rows, record, wechat):
     if wechat is not None:
-        rows = _merge_wechat(rows, wechat, record["date"])
+        blocked = set(record.get("wechat", {}).get("blocked_search_ids", []))
+        rows = _merge_wechat(rows, wechat, record["date"], blocked)
         record["wechat"] = {key: wechat[key] for key in (
             "registry_sha256", "complete", "collected_count", "reused_count", "api_cost", "total_api_cost")}
+        record["wechat"]["blocked_search_ids"] = sorted(blocked)
         record["wechat"]["accounts"] = {status: sum(a["status"] == status for a in wechat["accounts"])
                                           for status in ("ok", "empty", "failed")}
         record["wechat"]["articles"] = sum(bool(row.get("wechat_article_id")) for row in rows)

@@ -660,3 +660,31 @@ def test_reader_optional_statistics_failure_preserves_business_result(monkeypatc
     assert outcome['error'] == 'scoring_failed' and outcome['status'] == 'failed'
     assert outcome['database']['inserted'] == 1 and 'reader_overview' not in outcome
     assert 'SECRET statistics error' not in json.dumps(outcome)
+
+
+@pytest.mark.parametrize("error,code,category,label", [
+    ("同一文章发布时间存在冲突", "duplicate_date", "date", "同一文章的发布日期不一致"),
+    ("仅查首页，历史列表目标日覆盖未确认", "first_page", "list", "仅查首页"),
+    ("历史列表文章身份与注册账号不符（链接标识缺失或格式异常）", "link", "identity", "文章链接标识缺失"),
+    ("历史列表文章身份与注册账号不符（position与链接冲突）", "position", "identity", "接口 position"),
+    ("极致了公众号原始 ID 不存在（104）", "provider104", "identity", "接口 104"),
+])
+def test_detailed_cause_survives_retry_with_v1_compatible_outcome(
+        ledger, tmp_path, error, code, category, label):
+    run = ledger.start_run(TARGET, output_root=tmp_path)
+    report = {"date": TARGET, "complete": False, "articles": [], "error": error,
+              "accounts": [{"ghid": "gh_7af7ed4664f7", "status": "failed", "error": error + " PRIVATE"}]}
+    sent = []
+    result = ledger.finish_run(run, {"status": "partial", "collection": report},
+                               output_root=tmp_path, send_fn=capture(sent, success=False))
+    collection = result["outcome"]["collection"]
+    assert collection["cause"] == collection["failed_accounts"][0]["cause"] == category
+    assert category in ledger.V1_CAUSES
+    assert result["collection_cause_details"]["cause"] == code
+    assert "PRIVATE" not in json.dumps([result, sent])
+    retried = []
+    ledger.retry_pending(output_root=tmp_path, send_fn=capture(retried))
+    assert len(retried) == 1 and "国管局 · " + label in content(retried[0])
+    assert ledger._display_cause(collection, {"cause": "PRIVATE"}) == category
+    assert ledger._display_cause(collection, None) == category
+    assert ledger._display_cause(collection["failed_accounts"][0], {"ghid": "other", "cause": code}) == category

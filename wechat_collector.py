@@ -25,7 +25,6 @@ REGISTRY = Path(__file__).resolve().parent / "topic_packages" / "government_affa
 BEIJING = ZoneInfo("Asia/Shanghai")
 API_PREFIX = "/fbmain/monitor/v3"
 DEFAULT_API_BASE = "https://www.dajiala.com"
-MAX_PAGES_PER_ACCOUNT = 100
 MAX_PROVIDER_ATTEMPTS = 3
 TIMEOUT = (5, 25)
 WECHAT_HOST = "mp.weixin.qq.com"
@@ -182,23 +181,44 @@ def _provider_code_error(code, *, cost_money=None):
     return CollectionError(f"{message}（{code}）", retry_after=RETRY_DELAY_BY_CODE.get(code), cost_money=cost_money)
 
 
-def _article_identity(url):
-    if not isinstance(url, str):
-        return None
+def _parse_identity(url):
+    """Return only a verified identity or a fixed diagnostic, never a raw URL fragment."""
+    if not isinstance(url, str) or not url.strip():
+        return None, "missing_url"
     try:
         parsed = urlsplit(url)
-        if (parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != WECHAT_HOST
-                or parsed.path != "/s"):
-            return None
-        # WeChat's biz parameter is base64; a literal "+" must stay part of it.
-        params = parse_qs(parsed.query.replace("+", "%2B"))
-        biz, mid, idx = (params.get(field, []) for field in ("__biz", "mid", "idx"))
-        if (len(biz) == len(mid) == len(idx) == 1 and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", biz[0])
-                and re.fullmatch(r"[1-9][0-9]*", mid[0]) and re.fullmatch(r"[1-9][0-9]*", idx[0])):
-            return biz[0], mid[0], idx[0]
+        if parsed.scheme not in {"http", "https"}:
+            return None, "scheme"
+        if parsed.netloc.lower() != WECHAT_HOST:
+            return None, "host"
+        if parsed.path != "/s":
+            return None, "short_path" if parsed.path.startswith("/s/") else "path"
+        # A literal "+" in the WeChat biz must not become a space.
+        params = parse_qs(parsed.query.replace("+", "%2B"), keep_blank_values=True)
     except ValueError:
-        pass
-    return None
+        return None, "malformed"
+    identity = []
+    for key in ("__biz", "mid", "idx"):
+        values = params.get(key, [])
+        field = key.lstrip("_")
+        if len(values) > 1:
+            return None, "duplicate_" + field
+        if not values or not values[0]:
+            return None, "missing_" + field
+        pattern = r"[A-Za-z0-9+/]+={0,2}" if key == "__biz" else r"[1-9][0-9]*"
+        if not re.fullmatch(pattern, values[0]):
+            return None, "invalid_" + field
+        identity.append(values[0])
+    return tuple(identity), None
+
+
+def _article_identity(url):
+    return _parse_identity(url)[0]
+
+
+def _day_identity(target_date, article_id):
+    """Join only a verified biz/mid/idx within this business day, without storing its URL."""
+    return hashlib.sha256(f"{target_date}:{article_id}".encode("utf-8")).hexdigest()
 
 
 def _published_at(value):
@@ -216,7 +236,7 @@ def _published_at(value):
 
 
 def _publication(fields, keys, label):
-    evidence, instants = [], []
+    evidence = []
     for key in keys:
         value = fields.get(key)
         if value is None or value == "":
@@ -225,34 +245,59 @@ def _publication(fields, keys, label):
         if instant is None:
             raise CollectionError(f"{label}发布时间无法解析")
         evidence.append({"source": f"{label}:{key}", "raw": str(value), "date": instant.date().isoformat()})
-        instants.append(instant.timestamp())
     if not evidence:
         raise CollectionError(f"{label}缺少发布时间")
-    return evidence, instants[0]
+    return evidence
 
 
 def _check(evidence, target_date, link):
     return {**assess_publication_evidence(evidence, target_date), "link": link}
 
 
+class _RejectedArticle(CollectionError):
+    def __init__(self, message, reason, link_problem=None):
+        super().__init__(message)
+        self.reason = reason
+        self.link_problem = link_problem
+
+
+def _rejection_detail(position, item, exc, target_date):
+    # Rejected dates are hints for diagnostics only. Never use them for paging or acceptance.
+    detail = {"position": position, "reason": getattr(exc, "reason", "date"),
+              "date": None, "date_relation": "unknown"}
+    if getattr(exc, "link_problem", None):
+        detail["link_problem"] = exc.link_problem
+    if isinstance(item, dict):
+        try:
+            evidence = _publication(item, ("post_time", "post_time_str"), "wechat_history")
+        except CollectionError:
+            return detail
+        dates = {entry["date"] for entry in evidence}
+        if len(dates) == 1:
+            day = dates.pop()
+            detail["date"] = day
+            detail["date_relation"] = "target" if day == target_date else "older" if day < target_date else "newer"
+    return detail
+
+
 def _history_article(item, account, target_date):
     if not isinstance(item, dict):
-        raise CollectionError("历史列表条目格式异常")
+        raise _RejectedArticle("历史列表条目格式异常", "entry")
     link, title = item.get("url"), item.get("title")
-    identity = _article_identity(link)
+    identity, problem = _parse_identity(link)
     if not identity:
-        raise CollectionError("历史列表文章身份与注册账号不符（链接标识缺失或格式异常）")
+        raise _RejectedArticle("历史列表文章身份与注册账号不符（链接标识缺失或格式异常）", "link", problem)
     if identity[0] != account["biz"]:
-        raise CollectionError("历史列表文章身份与注册账号不符")
+        raise _RejectedArticle("历史列表文章身份与注册账号不符", "account_biz")
     for key, identifier in zip(("biz", "appmsgid", "position"), identity):
         if key in item and str(item[key]) != identifier:
-            raise CollectionError(f"历史列表文章身份与注册账号不符（{key}与链接冲突）")
+            raise _RejectedArticle(f"历史列表文章身份与注册账号不符（{key}与链接冲突）", key)
     if not isinstance(title, str) or not title.strip():
-        raise CollectionError("历史列表文章缺少标题")
-    evidence, instant = _publication(item, ("post_time", "post_time_str"), "wechat_history")
+        raise _RejectedArticle("历史列表文章缺少标题", "title")
+    evidence = _publication(item, ("post_time", "post_time_str"), "wechat_history")
     check = _check(evidence, target_date, link)
-    if check["published_date"] is None:
-        raise CollectionError("历史列表发布时间存在冲突")
+    # Keep conflicting dates attached to their verified identity until the
+    # group is checked, so a second copy cannot bypass the rejection.
     row = {
         "keyword": TOPIC, "main_keyword": TOPIC, "search_keyword": account["name"], "source": account["name"],
         "sourceapi": "极致了api", "date": check["published_date"], "fetchdate": target_date,
@@ -261,88 +306,77 @@ def _history_article(item, account, target_date):
         "wechat_content_status": "failed", "wechat_content_error": "正文待采集",
         "publication_check": check,
     }
-    return row, instant
+    return row
 
 
 def _read_page(response, account, state, target_date):
-    """Keep verified rows and return whether to stop paging this account for now."""
+    """Scan the whole first page, irrespective of publication order."""
     if response.get("ghid") != account["ghid"]:
         raise CollectionError("历史列表原始 ID 与注册账号不符")
     entries, end = response.get("data"), response.get("is_end")
     if (response.get("error_msg") or not isinstance(entries, list)
             or type(end) not in (int, bool) or end not in (0, 1) or (not entries and not end)):
         raise CollectionError("历史列表页格式异常")
-    rows, ids, rejected = [], set(), Counter()
+    groups, rejected = {}, Counter()
+    seen_older = False
     duplicates = 0
-    for item in entries:
+    rejected_items = []
+    for position, item in enumerate(entries, 1):
         try:
-            row, instant = _history_article(item, account, target_date)
+            row = _history_article(item, account, target_date)
         except CollectionError as exc:
             rejected[str(exc)] += 1
+            rejected_items.append(_rejection_detail(position, item, exc, target_date))
             continue
-        article_id = row["wechat_article_id"]
-        if article_id in ids:
-            duplicates += 1
+        groups.setdefault(row["wechat_article_id"], []).append((position, row))
+
+    # A later copy may contradict the first one. Resolve the whole identity
+    # before using any of its dates for admission or coverage.
+    articles = state["articles"]
+    held = state.setdefault("held_articles", {})
+    conflicts = set(state.get("date_conflicts", []))
+    conflicts.update(_day_identity(target_date, key) for key in held)
+    for article_id, copies in groups.items():
+        fingerprint = _day_identity(target_date, article_id)
+        duplicates += len(copies) - 1
+        days = {row["date"] for _, row in copies}
+        if article_id in articles:
+            days.add(articles[article_id]["row"]["date"])
+        if None in days or len(days) > 1:
+            conflicts.add(fingerprint)
+            if article_id in articles:
+                held[article_id] = articles.pop(article_id)
+            if len(copies) > 1 or article_id in held:
+                conflict = _RejectedArticle("同一文章发布时间存在冲突", "duplicate_date")
+            else:
+                conflict = _RejectedArticle("历史列表发布时间存在冲突", "date")
+            rejected[str(conflict)] += len(copies)
+            for position, _ in copies:
+                rejected_items.append(_rejection_detail(position, entries[position - 1], conflict, target_date))
             continue
-        ids.add(article_id)
-        rows.append((row, instant))
+        row = copies[0][1]
+        if row["date"] < target_date and fingerprint not in conflicts:
+            seen_older = True
         if row["date"] == target_date:
-            state["articles"].setdefault(article_id, {
+            conflicts.discard(fingerprint)
+            if article_id in held:
+                articles[article_id] = held.pop(article_id)
+            articles.setdefault(article_id, {
                 "history_evidence": row["publication_check"]["evidence"], "row": row,
             })
 
-    instants = [instant for _, instant in rows]
-    out_of_order = any(first < second for first, second in zip(instants, instants[1:]))
-    if rows and state["oldest_time"] is not None:
-        out_of_order |= max(instants) > state["oldest_time"]
-
-    diagnostics = state.setdefault("history_diagnostics", {})
-    page_number = len(state["visited_offsets"]) + 1
-    if out_of_order or rejected or duplicates:
-        diagnostics[str(page_number)] = {
-            "page": page_number, "out_of_order": out_of_order,
+    if rejected or duplicates:
+        state["history_diagnostics"]["1"] = {
+            "page": 1, "out_of_order": False, "rejected_items": rejected_items,
             "duplicates": duplicates, "rejected": dict(rejected),
         }
-    else:
-        diagnostics.pop(str(page_number), None)
-
-    offset = response.get("offset")
-    if not end and (not isinstance(offset, str) or not offset.strip()
-                    or offset in state["visited_offsets"] or offset == state["offset"]):
-        raise CollectionError("历史列表翻页游标重复或缺失")
-    prior_ids = set(state["boundary_ids"]).union(state.get("last_page_ids", ()))
-    if ids and ids.issubset(prior_ids):
-        raise CollectionError("历史列表翻页内容重复")
-
-    checking_boundary = state.get("confirm_history_boundary", False)
-    older_rows = sum(row["date"] < target_date for row, _ in rows)
-    has_order_warning = any(page["out_of_order"] for page in diagnostics.values())
-    coverage_confirmed = bool(end)
-    if older_rows:
-        # An isolated older row cannot establish the date boundary once ordering is uncertain.
-        if checking_boundary or has_order_warning or rejected:
-            coverage_confirmed |= older_rows == len(rows) and not out_of_order and not rejected
-        else:
-            coverage_confirmed = True
-
-    if rows:
-        oldest = min(instants)
-        boundary_ids = (state["boundary_ids"].copy() if oldest == state["oldest_time"] else [])
-        boundary_ids.extend(row["wechat_article_id"] for row, instant in rows
-                            if instant == oldest and row["wechat_article_id"] not in boundary_ids)
-        state.update(oldest_time=oldest, boundary_ids=boundary_ids)
-    state["visited_offsets"].append(state["offset"])
-    unresolved = any(page["rejected"] for page in diagnostics.values())
-    pause = checking_boundary and not coverage_confirmed
-    state.update(
-        last_page_ids=sorted(ids),
-        offset="" if coverage_confirmed else offset,
-        list_done=coverage_confirmed and not unresolved,
-        confirm_history_boundary=not coverage_confirmed and (checking_boundary or older_rows > 0),
-        restart_history=coverage_confirmed and unresolved,
-        list_error="历史列表目标日覆盖未确认" if pause else None,
-    )
-    return coverage_confirmed or pause
+    # No cursor is followed, even on a retry. Only verified dates can
+    # distinguish a quiet day from a first page filled by newer articles.
+    state["visited_offsets"] = [""]
+    # An absent row (or a failed request) does not resolve an earlier conflict.
+    state["date_conflicts"] = sorted(conflicts)
+    state["list_done"] = not conflicts and not rejected and (bool(end) or seen_older)
+    state["list_error"] = None if end or seen_older else "仅查首页，历史列表目标日覆盖未确认"
 
 
 def _text(element):
@@ -381,7 +415,7 @@ def _direct_body(html, row):
     # WeChat article pages also expose their publication epoch in an inline variable.
     epochs = re.findall(r'\b(?:var |window\.)ct\s*=\s*["\']?(\d{10,13})\b', html)
     for value in dict.fromkeys(epochs):
-        parsed, _ = _publication({"ct": value}, ("ct",), "wechat_http")
+        parsed = _publication({"ct": value}, ("ct",), "wechat_http")
         direct.extend(parsed)
     return (None if unparsed else text), direct
 
@@ -395,7 +429,7 @@ def _detail_body(response, row, evidence):
             or any(response[key] != row["wechat_ghid"] for key in
                    ("user_name", "ghid", "gh_id") if key in response)):
         raise CollectionError("极致了正文文章身份与列表不符")
-    detail_evidence, _ = _publication(response, ("pubtime", "post_time", "post_time_str"), "wechat_detail")
+    detail_evidence = _publication(response, ("pubtime", "post_time", "post_time_str"), "wechat_detail")
     check = _check(evidence + detail_evidence, row["fetchdate"], row["link"])
     if check["status"] != "accepted":
         return "", check
@@ -423,7 +457,7 @@ def _store_body(row, text, check, method):
 
 
 class _CollectionState:
-    """Checkpoint the next cursor, article bodies and provider charges under the daily lock."""
+    """Checkpoint list status, article bodies and provider charges under the daily lock."""
 
     def __init__(self, path, target_date):
         self.path = path
@@ -435,8 +469,10 @@ class _CollectionState:
             self.accounts = saved["accounts"]
         self.target_date = target_date
         self.initial_cost = self.total_cost()
-        self.initial = {key: (_cost(record["total_api_cost"]), set(record["articles"]))
-                        for key, record in self.accounts.items()}
+        self.initial = {
+            key: (_cost(record["total_api_cost"]), set(record["articles"]).union(record.get("held_articles", {})))
+            for key, record in self.accounts.items()
+        }
 
     def account(self, account):
         key = f"{account['ghid']}/{account['biz']}"
@@ -474,27 +510,17 @@ class _CollectionState:
 
 def _collect_account(client, journal, account):
     key, state = journal.account(account)
-    if state.pop("restart_history", False):
-        # Revisit rejected entries on a later run while reusing verified article checkpoints.
+    if not state["list_done"]:
+        # Discard legacy pagination state, retaining verified articles and costs.
         state.update(offset="", visited_offsets=[], oldest_time=None, boundary_ids=[],
-                     last_page_ids=[], history_diagnostics={}, confirm_history_boundary=False)
-    for _ in range(MAX_PAGES_PER_ACCOUNT):
-        if state["list_done"]:
-            break
+                     last_page_ids=[], history_diagnostics={}, confirm_history_boundary=False,
+                     restart_history=False, list_error="历史列表待采集")
         try:
-            page = journal.request(state, client.post_history, account["ghid"], state["offset"])
-            stop_paging = _read_page(page, account, state, journal.target_date)
+            page = journal.request(state, client.post_history, account["ghid"], "")
+            _read_page(page, account, state, journal.target_date)
         except CollectionError as exc:
             state["list_error"] = str(exc)
-            journal.save()
-            break
         journal.save()
-        if stop_paging:
-            break
-    else:
-        if not state["list_done"]:
-            state["list_error"] = "历史列表达到本次分页上限"
-            journal.save()
 
     for article in state["articles"].values():
         row = article["row"]
@@ -543,6 +569,8 @@ def _account_report(account, journal, key, state):
     errors = [state["list_error"]] if state["list_error"] else []
     if rejections:
         errors.extend(f"{count} 条未通过：{reason}" for reason, count in rejections.items())
+    if state.get("date_conflicts") and not any("发布时间存在冲突" in reason for reason in rejections):
+        errors.append("同一文章发布时间存在冲突，尚未重新核实")
     if failures:
         first_error = next(row["wechat_content_error"] for row in articles if row["wechat_content_status"] == "failed")
         errors.append(f"{failures} 篇正文未通过：{first_error}")
@@ -551,9 +579,12 @@ def _account_report(account, journal, key, state):
     status = "failed" if errors else ("ok" if articles else "empty")
     report = {
         "ghid": account["ghid"], "name": account["name"], "status": status, "error": "；".join(errors) or None,
+        "pages_read": len(state["visited_offsets"]), "list_error": state["list_error"],
         "count": len(articles), "collected_count": len(articles) - reused, "reused_count": reused,
         "api_cost": float(costs - previous_cost), "total_api_cost": float(costs),
     }
+    if state.get("date_conflicts"):
+        report["date_conflicts"] = state["date_conflicts"]
     if history_diagnostics:
         report["history_diagnostics"] = history_diagnostics
     return report, articles
