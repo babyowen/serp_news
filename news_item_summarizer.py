@@ -138,7 +138,8 @@ class WechatSummaryEvidence:
             if item["status"] == "skipped":
                 self.unmapped.append(dict(candidate, status="not_needed"))
                 continue
-            matches = by_key.get((title_key(item["title"]), item.get("stored_link")), [])
+            stored_title = item.get("stored_title", item["title"])
+            matches = by_key.get((title_key(stored_title), item.get("stored_link")), [])
             if item["status"] not in {"inserted", "duplicate"} or len(matches) != 1:
                 self.unmapped.append(dict(candidate, status="pending"))
                 continue

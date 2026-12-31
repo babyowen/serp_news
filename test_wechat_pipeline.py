@@ -67,8 +67,13 @@ class Database:
         self.rowcount = 0
         if "news_websites" in sql or "news_source_stats" in sql:
             self.result = []
-        elif sql.startswith("SELECT title, link"):
-            self.result = [(r["title"], r["link"]) for r in self.rows if r["keyword"] == params[0]]
+        elif sql.startswith("SELECT title, link, id"):
+            self.result = [(r["title"], r["link"], r.get("id", i))
+                           for i, r in enumerate(self.rows, 1) if r["keyword"] == params[0]]
+        elif sql.startswith("SELECT title, link, content, score"):
+            self.result = [(r["title"], r["link"], r["content"], r.get("score"))
+                           for i, r in enumerate(self.rows, 1)
+                           if r["keyword"] == params[0] and r.get("id", i) in params[1:]]
         elif sql.lstrip().startswith("INSERT INTO"):
             day, title, link, source, fetchdate, sourceapi, _, keyword, content, _, _, score, search_keyword = params
             if title == self.reject:
@@ -343,6 +348,7 @@ def test_wechat_import_lost_commit_ack_does_not_report_an_insert(integration):
 
 @pytest.mark.parametrize("stored_title,candidate_title", [
     ("跨来源同一标题", "跨来源同一标题"),
+    ("跨来源同一标题。", "跨来源 同一标题！"),
     ("跨来源  同一标题", "跨来源 同一标题"),
     ("跨来源\u3000同一标题", "跨来源\u00a0\t同一标题"),
 ])
@@ -363,6 +369,9 @@ def test_wechat_summary_maps_same_title_to_actual_database_row(integration, stor
     imported = read(receipts / "database.json")
     assert imported["counts"] == {"inserted": 1, "duplicate": 2, "failed": 0, "skipped": 0}
     assert [row["stored_link"] for row in imported["articles"] if row["status"] == "duplicate"] == [shared["link"]] * 2
+    if stored_title.endswith("。"):
+        assert all(row["stored_title"] == stored_title for row in imported["articles"]
+                   if row["status"] == "duplicate")
     summarized = read(receipts / "summary.json")
     assert summarized["counts"] == {
         "succeeded": 1, "failed": 0, "already_done": 0, "not_needed": 1, "pending": 0

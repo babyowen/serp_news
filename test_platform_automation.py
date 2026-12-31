@@ -429,7 +429,7 @@ def test_transaction_error_never_reports_uncommitted_rows(tmp_path,monkeypatch,s
                 pending.clear()
                 raise pymysql.err.OperationalError(code,"transaction aborted")
             if relevant:pending.append(params[1])
-        def fetchall(self):return [] if stage=="insert" else [(good["title"],good["link"]),(bad["title"],bad["link"])]
+        def fetchall(self):return [] if stage=="insert" else [(good["title"],good["link"],1),(bad["title"],bad["link"],2)]
     def rollback():rollbacks.append(True);pending.clear()
     monkeypatch.setattr(db,"cursor",Cursor())
     monkeypatch.setattr(db,"conn",SimpleNamespace(commit=lambda:committed.extend(pending),rollback=rollback))
