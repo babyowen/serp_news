@@ -700,3 +700,45 @@ def test_wechat_summary_evidence_distinguishes_direct_generated_and_low_score(in
     assert run['outcome']['reader_overview']['summary']['ready_direct'] == 1
     assert run['outcome']['reader_overview']['summary']['ready_generated'] == 1
     assert run['outcome']['reader_overview']['summary']['low_score'] == 1
+
+
+def test_wechat_duplicate_dates_block_search_until_homepage_reverified(integration):
+    main, accounts, provider, db, scored, cards, commands = integration
+    a = accounts[0]
+    good = article(208, biz=a["biz"])
+    older = article(208, biz=a["biz"], when="before")
+    search_url = good["url"].replace("#rd", "&tracking=search")
+    provider.search_rows["机关事务管理"] = [news(good["title"], search_url)]
+    provider.pages[a["ghid"], ""] = [
+        page(good, older, ghid=a["ghid"]), page(ghid=a["ghid"]), page(good, ghid=a["ghid"]),
+    ]
+    folder = Path("output", DAY)
+    diagnostics = folder / "diagnostics" / "government_affairs_fetch.json"
+    for _ in range(2):
+        assert main.main(DAY, keyword=TOPIC) is False
+        assert not db.rows and not scored
+        assert read(folder / f"{DAY}_{TOPIC}.json") == []
+        assert len(read(diagnostics)["wechat"]["blocked_search_ids"]) == 1
+    assert main.main(DAY, keyword=TOPIC) is True
+    assert read(diagnostics)["wechat"]["blocked_search_ids"] == []
+    assert [r["link"] for r in db.rows] == [good["url"]]
+    assert scored == [good["title"]]
+    assert all(call[2] == "" for call in provider.calls if call[0] == "history")
+
+
+def test_conflict_blocks_cached_search_match_only_for_same_day():
+    from government_affairs_pipeline import _merge_wechat
+    from wechat_collector import _article_identity, _day_identity
+
+    link = article(208)["url"]
+    identity = "/".join(_article_identity(link))
+    hit = news("原搜索记录", link)
+    cached = {"wechat_article_id": identity, "wechat_search_matches": [hit]}
+    unrelated = news("其他报道", article(209)["url"])
+    fingerprint = _day_identity(DAY, identity)
+    report = {"date": DAY, "articles": [], "accounts": [{"date_conflicts": [fingerprint]}]}
+    blocked = set()
+    assert _merge_wechat([cached, unrelated], report, DAY, blocked) == [unrelated]
+    assert blocked == {fingerprint}
+    tomorrow = "2026-11-14"
+    assert _merge_wechat([cached], dict(report, date=tomorrow), tomorrow) == [hit]

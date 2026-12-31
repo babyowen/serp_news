@@ -64,11 +64,32 @@ COLLECTION_CAUSES = {
     "auth": ("接口鉴权或配置", ("鉴权失败", "缺少 WECHAT_API_KEY", "WECHAT_API_BASE_URL 必须")),
     "quota": ("供应商余额不足", ("极致了余额不足",)),
     "http": ("网络或 HTTP 请求失败", (" HTTP ", "网络请求失败", "请求频繁")),
+    "duplicate_date": ("同一文章的发布日期不一致", ("同一文章发布时间存在冲突",)),
     "date": ("发布时间冲突", ("发布时间与列表不符", "发布时间存在冲突")),
+    "link": ("文章链接标识缺失或格式异常", ("链接标识缺失或格式异常",)),
+    "ghid": ("历史列表账号与登记账号不符", ("历史列表原始 ID 与注册账号不符",)),
+    "biz": ("接口 biz 与链接冲突", ("biz与链接冲突",)),
+    "appmsgid": ("接口 appmsgid 与链接冲突", ("appmsgid与链接冲突",)),
+    "position": ("接口 position 与链接冲突", ("position与链接冲突",)),
+    "provider101": ("接口 101，文章已删除、账号被封或迁移", ("（101）",)),
+    "provider104": ("接口 104，公众号原始 ID 不存在", ("（104）",)),
+    "cursor": ("翻页游标重复或缺失", ("翻页游标重复或缺失",)),
+    "repeat": ("翻页内容重复", ("翻页内容重复",)),
     "identity": ("账号或文章身份不符", ("身份与", "原始 ID", "已删除、账号被封或已迁移")),
     "body": ("正文处理失败", ("篇正文未通过", "正文字段", "文章解析失败")),
+    "first_page": ("仅查首页，无法确认目标日文章是否取全", ("仅查首页",)),
+    "coverage": ("目标日文章是否取全仍待确认", ("历史列表目标日覆盖未确认", "历史列表达到本次分页上限")),
     "list": ("历史列表或接口响应异常", ("历史列表", "历史页", "响应格式", "系统错误", "内部服务器错误")),
     "unknown": ("原因待核查", ()),
+}
+# The original v1 reader rejects the whole run for an unfamiliar cause
+# in outcome.collection. It ignores optional fields on the run itself.
+V1_CAUSES = {"auth", "quota", "http", "date", "identity", "body", "list", "unknown"}
+CAUSE_CATEGORY = {
+    "duplicate_date": "date",
+    "link": "identity", "ghid": "identity", "biz": "identity", "appmsgid": "identity",
+    "position": "identity", "provider101": "identity", "provider104": "identity",
+    "cursor": "list", "repeat": "list", "first_page": "list", "coverage": "list",
 }
 PUBLIC_GHID = re.compile(r"gh_[0-9a-zA-Z]{1,32}")
 PUBLIC_NAME = re.compile(r"[\u3400-\u9fffA-Za-z0-9 ·（）()\-]{1,64}")
@@ -359,6 +380,34 @@ def _money(value):
     return "未知" if value is None else f"¥{value:.2f}"
 
 
+def _v1_cause(code):
+    if code is None or code in V1_CAUSES:
+        return code
+    return CAUSE_CATEGORY.get(code, "unknown")
+
+
+def _freeze_causes(run):
+    """Keep the v1 outcome readable even if the entire release is rolled back."""
+    collection = run["outcome"]["collection"]
+    failures = collection["failed_accounts"]
+    details = {"cause": collection["cause"],
+               "failed_accounts": [{"ghid": f["ghid"], "cause": f["cause"]} for f in failures]}
+    if any(row["cause"] != _v1_cause(row["cause"]) for row in [collection, *failures]):
+        run["collection_cause_details"] = details
+        for row in [collection, *failures]:
+            row["cause"] = _v1_cause(row["cause"])
+
+
+def _display_cause(row, detail):
+    # Old ledgers, invalid details and future codes fall back to the recorded
+    # category. Only fixed labels from COLLECTION_CAUSES may reach a card.
+    if isinstance(detail, dict) and detail.get("ghid") == row.get("ghid"):
+        code = detail.get("cause")
+        if isinstance(code, str) and code in COLLECTION_CAUSES and _v1_cause(code) == row["cause"]:
+            return code
+    return row["cause"]
+
+
 def _result_card(run):
     status = run["status"]
     outcome = run["outcome"]
@@ -422,11 +471,17 @@ def _result_card(run):
             problems.append(f"{label} {outcome['summary'][key]} 篇（含历史重复文章）")
     if problems:
         exceptions.append("⚠️ **待关注**：" + "；".join(problems) + "。")
+    details = run.get("collection_cause_details")
+    if not isinstance(details, dict):
+        details = {}
+    accounts = details.get("failed_accounts")
+    if not isinstance(accounts, list) or len(accounts) != len(collection["failed_accounts"]):
+        accounts = [None] * len(collection["failed_accounts"])
     if collection["failed_accounts"]:
         exceptions.append("⚠️ **采集失败账号**")
-        for failed in collection["failed_accounts"]:
+        for failed, detail in zip(collection["failed_accounts"], accounts):
             account = failed['name'] if failed["ghid"] else "账号未识别"
-            exceptions.append(f"- {account} · {COLLECTION_CAUSES[failed['cause']][0]}")
+            exceptions.append(f"- {account} · {COLLECTION_CAUSES[_display_cause(failed, detail)][0]}")
     account_counts = [collection[key] for key in ('accounts_ok', 'accounts_empty', 'accounts_failed')]
     total_accounts = sum(account_counts) if all(n is not None for n in account_counts) else None
     duration = f"{elapsed // 60} 分 {elapsed % 60} 秒" if elapsed >= 60 else f"{elapsed} 秒"
@@ -442,7 +497,7 @@ def _result_card(run):
     if collection["complete"] is False:
         reasons.append(ERROR_REASONS["collection_incomplete"])
     if collection["cause"]:
-        reasons.append(COLLECTION_CAUSES[collection["cause"]][0])
+        reasons.append(COLLECTION_CAUSES[_display_cause(collection, details)][0])
     error = outcome["error"]
     if error and ERROR_REASONS[error] not in reasons:
         reasons.append(ERROR_REASONS[error])
@@ -457,6 +512,7 @@ def _end_run(path, run, outcome, finished):
     run.update(status=outcome["status"], finished_at=finished.isoformat(),
                outcome=_outcome_summary(outcome, run["date"]),
                notification={"state": "pending", "attempts": 0})
+    _freeze_causes(run)
     atomic_json(path, run)
 
 
