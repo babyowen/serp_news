@@ -1,0 +1,17 @@
+[Unit]
+Description=Review yesterday's production news scores after the full batch
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/www/wwwroot/serp_news
+Environment=TZ=Asia/Shanghai AUTO_MIGRATE_DEDUP_INDEX=0
+ExecStart=/www/wwwroot/serp_news/.venv/bin/python -Bu -m scoring_quality.review --scheduled --since 2026-12-15 --execute
+SuccessExitStatus=2
+TimeoutStartSec=120min
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/www/serp-news-state

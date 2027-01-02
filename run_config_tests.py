@@ -11,6 +11,7 @@ from test_config_store import LLM_TEST_ENV
 ROOT = Path(__file__).resolve().parent
 TESTS = [
     "test_deepseek_search.py",
+    "test_scoring_quality.py",
     "test_bing_source_recovery.py",
     "test_pr28_quality.py",
     "test_platform_automation.py",
@@ -60,6 +61,14 @@ dotenv.load_dotenv = lambda *a, **k: False
 
 
 def main():
+    args = sys.argv[1:]
+    private = "--private-scoring" in args
+    tests = TESTS
+    if private:
+        args.remove("--private-scoring")
+        tests = ["test_scoring_quality.py", "tests/private_scoring_checks.py"]
+        if not (ROOT / "scoring_quality/calibration.py").is_file():
+            raise SystemExit("--private-scoring 需要本地私有校准模块和候选文件，常规回归请使用 python run_config_tests.py")
     with tempfile.TemporaryDirectory(prefix="serp-offline-tests-") as directory:
         path = Path(directory)
         store = ConfigStore(path / "runtime.sqlite3")
@@ -75,6 +84,7 @@ def main():
                "MYSQL_PASSWORD": "offline_test", "MYSQL_DB": "offline_test", "MYSQL_TABLE": "scored_news_test",
                "SERPAPI_KEY": "offline-test-key", "GNEWS_API_KEY": "offline-test-key",
                "ENABLE_DEEPSEEK_SEARCH": "0", "DEEPSEEK_SEARCH_API_KEY": "",
+               "SERP_SCORING_PREVIEW": "", "SERP_TEST_PRIVATE_SCORING": "1" if private else "0",
                "WECHAT_API_KEY": "", "WECHAT_API_VERIFYCODE": "", "WECHAT_API_BASE_URL": "",
                "ENABLE_GOVERNMENT_WECHAT": "", "SERP_WECHAT_STAGE_RUN_ID": "", "SERP_WECHAT_STAGE_DATE": "",
                "BAILIAN_API_KEY": "offline-test-key", "FEISHU_USER_ID": "", "FEISHU_APP_ID": "", "FEISHU_APP_SECRET": "",
@@ -85,7 +95,7 @@ def main():
         for name in [key for key in list(env) if key.startswith("LLM_") and key not in LLM_TEST_ENV]:
             env.pop(name, None)
         program = GUARDS + "\nimport pytest\nraise SystemExit(pytest.main(sys.argv[1:]))\n"
-        result = subprocess.run([sys.executable, "-B", "-c", program, "-q", "-p", "no:cacheprovider", *[str(ROOT / name) for name in TESTS], *sys.argv[1:]], cwd=path, env=env)
+        result = subprocess.run([sys.executable, "-B", "-c", program, "-q", "-p", "no:cacheprovider", *[str(ROOT / name) for name in tests], *args], cwd=path, env=env)
         if result.returncode:
             return result.returncode
         # This older regression exits at module scope, so run it in its own process.

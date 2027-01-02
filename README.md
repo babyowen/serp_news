@@ -1,6 +1,8 @@
 # 新闻采集与AI分析自动化系统
 
-每日自动采集、评分、摘要、归档的新闻处理流水线，配合 Bootstrap 管理前端。
+新闻系统通过 SerpAPI、DeepSeek Search、机关事务官微和中国烟草官网汇集新闻，按专题筛选高价值报道，为周报和知识库提供素材。
+
+[需求与流程图](REQUIREMENTS.md) · [运行与巡检分工](docs/operations.md#每日分工与渠道统计) · [评分复检与发布](scoring_quality/README.md) · [问题档案](ISSUES.md)
 
 所有关键词使用同一套平台处理规则，关键词之间仅保留业务配置差异。日期核验、有限自动复核和“明确旧事件最高 2 分”规则见 [平台日期复核与评分时效](docs/platform-date-review.md)。
 
@@ -8,7 +10,7 @@ Bing 新闻的请求参数、来源异常日志及生产诊断见 [Bing 渠道�
 
 ## 核心特性
 
-- **7步流水线**：采集 → 正文提取 → AI评分 → 数据库写入 → 单条摘要 → 地域分析 → 烟草爬虫
+- **生产日批**　检索与官微采集 → 正文提取 → 专题评分 → 数据库写入 → 单条摘要及地域标注。烟草官网在 iMac 独立运行。
 - **多源采集**　日批使用 Google News、百度新闻、Bing News、DuckDuckGo News，另可启用 DeepSeek Search。
 - **多级兜底正文提取**：MSN 公开详情/腾讯内嵌正文/定制规则 → trafilatura → newspaper3k → Playwright → Selenium
 - **AI智能评分**：0-5分量化评估，支持关键词专属评分标准，3线程并发
@@ -16,9 +18,9 @@ Bing 新闻的请求参数、来源异常日志及生产诊断见 [Bing 渠道�
 - **地域标注**：公积金等主题自动标注城市级地域标签
 - **公积金业务类型**：高分公积金新闻支持最多两个可治理的一级/二级业务标签
 - **机关事务专题**：全国采集供江苏参考，专属业务评分标准与完整摘要；首次按[评测与增量启用流程](docs/government-affairs-acceptance.md)启用，保留生产配置调整。
-- **机关事务官微**：38个已核验账号并入现有专题，支持断点续采、完整处理后的飞书结果及每天北京时间09:00独立漏跑检查。默认关闭，配置见[运维说明](docs/operations.md#机关事务官微与飞书结果)，账号见[来源清单](docs/government-affairs-wechat-sources.md)，验证见[开发及首轮生产记录](docs/government-affairs-wechat-verification.md)。2026-11-15首轮已运行，新增为0是因为文章已在一周补跑中入库；内容质量和去重评分仍有待办。
+- **机关事务官微**：38 个已核验账号各查历史列表首页，后页文章可能遗漏。目标日文章并入现有专题，支持断点续采、完整处理后的飞书结果及每天北京时间09:00独立漏跑检查。默认关闭，配置见[运维说明](docs/operations.md#机关事务官微与飞书结果)，账号见[来源清单](docs/government-affairs-wechat-sources.md)，验证见[开发及首轮生产记录](docs/government-affairs-wechat-verification.md)。2026-11-15首轮已运行，新增为0是因为文章已在一周补跑中入库；内容质量和去重评分仍有待办。
 - **银行新闻监测**：`烟草服务银行`主题覆盖8家指定银行，优先筛选江苏省内重要动态
-- **烟草官网爬取**：中国烟草官网3个栏目定向采集
+- **烟草官网爬取**：中国烟草官网五个栏目定向采集，正文有效的稿件固定 4 分
 - **Bootstrap管理前端**：关键词配置、模型查看、运行监控及公积金标注覆盖率看板
 
 ## 快速开始
@@ -62,9 +64,10 @@ MYSQL_DB=serp_news
 # 可选：切换到测试表（开发用）
 # MYSQL_TABLE=scored_news_test
 
-# 流程开关（默认全部开启）
+# 单条摘要开关，公积金地域和业务类型在摘要阶段处理
 # ENABLE_ITEM_SUMMARIZER=1
-# ENABLE_REGION_ANALYZER=1
+# 官网已由 iMac 负责时，主任务关闭独立官网步骤
+# ENABLE_TOBACCO_CRAWLER=0
 # 日常生产批次默认不执行表结构变更；仅维护窗口显式设为 1
 AUTO_MIGRATE_DEDUP_INDEX=0
 ```
@@ -84,16 +87,20 @@ python config_cli.py --store "$SERP_CONFIG_STORE" init --defaults
 
 ### DeepSeek Search 日常采集
 
+生产已在 2027-01-02 启用此渠道，首个目标业务日为 2027-01-02。原独立采集与评估已停用，历史记录保留。新环境按下列开关配置。
+
 [需求与验收范围 #66](https://github.com/babyowen/serp_news/issues/66) 与 [隔离验收脚本](tests/ds_mysql_acceptance.py)。
 
 - 默认关闭。正式切换时先停用独立试验的定时采集与重复评分，保留历史归档。仅在日批运行环境提供 `DEEPSEEK_SEARCH_API_KEY` 并设 `ENABLE_DEEPSEEK_SEARCH=1`。不改搜索关键词、模型、提示词或数据库结构。外置配置沿用批次绑定。请从新业务日开始，已有采集结果仍按现有续跑规则复用。
-- 每个启用的搜索词按北京时间目标日单次请求最多 50 条，复用搜索日期过滤、原文核验和正文抓取。仅在原文无日期证据且无冲突时允许经复验的搜索日期兜底。搜索摘要不进入评分。原渠道在同专题同链接时优先。保留现有同批评分去重和入库查重，不提前查历史库，也不把同一事件的不同报道合并成一篇。
+- 每个启用的搜索词按北京时间目标日单次请求最多 50 条，复用搜索日期过滤、原文核验和正文抓取。仅在原文无日期证据且无冲突时允许经复验的搜索日期兜底。搜索摘要不进入评分。原渠道在同专题同链接时优先。保留原有评分与入库去重。评分前不额外查历史库，入库时同专题同链接优先判重，同题异链按正文相似度和关键事实判断。不同媒体的报道按实际入库条数统计。
 - 每词日志记录 `DS:ok`、`DS:empty`、`DS:partial` 或 `DS:failed`。关闭时维持原日志。异常不使原搜索或官微阶段失败。核对 `output/<业务日>/diagnostics/deepseek_search/` 中的专题、检索词、有效结果和时间证据。每个检索词保留本次去重前的可用搜索结果，超出 255 字符的标题和媒体名在进入主流程时缩短，完整值保存在诊断记录中。此记录不代表最终入库数量或完整的媒体转载数。
 - `sourceapi=deepseek_search` 标识 DS，`source` 是原媒体。正式评分文件另带 `ds_daily=true`，可参与日常复检。历史试验稿保持隔离。核对新增、重复、历史分数及摘要时要直接查库，不以作业结束代替数据验收。
 - 回退时在下个新批次前设 `ENABLE_DEEPSEEK_SEARCH=0`。已生成的批次、原有摘要与历史入库数据均保留。进行中的批次不要切换开关。
 - 运行 `python -B run_config_tests.py` 做离线回归。另用 `python -B tests/ds_mysql_acceptance.py` 做真实写库验收。此命令需要本机 Docker，使用一次性 MySQL 8.4 容器、回环端口及合成样本，模拟搜索、网页和模型，不读取正式服务配置。分别核对关闭、正常、超时，复跑同日并模拟写库失败。真实官微和官网不开启，其分支用既有独立回归覆盖。
 
 ### 创建数据库表
+
+下列 SQL 提供新闻、来源和统计三张表。公积金分类还依赖别名表，新环境须按 [初始化脚本](news_business_type_schema.py) 核对目标表后单独初始化。旧浏览页查询的历史日报表 `summary_news` 不在本节建表范围，详见 [GOV-004](ISSUES.md#gov-004)。
 
 ```sql
 CREATE TABLE IF NOT EXISTS `scored_news` (
@@ -194,13 +201,13 @@ AUTO_MIGRATE_DEDUP_INDEX=1 python write_to_mysql.py --date YYYY-MM-DD     # 仅�
 
 | 步骤 | 脚本 | 说明 | 控制 |
 |------|------|------|------|
-| 1 | `fetch_and_filter.py` → `news_fetcher.py` | 5源采集，去重合并 | - |
+| 1 | `fetch_and_filter.py` → `news_fetcher.py` | 四个原搜索引擎与可选 [DeepSeek Search](deepseek_search.py) 合并 | `ENABLE_DEEPSEEK_SEARCH` |
 | 2 | `fetch_content.py` | 5级兜底正文提取 | - |
 | 3 | `news_scorer.py` | AI评分0-5分，3线程并发 | - |
 | 4 | `write_to_mysql.py` | MySQL持久化 | - |
 | 5 | `news_item_summarizer.py` | 单条500字摘要；公积金同时标注地域和业务类型 | `ENABLE_ITEM_SUMMARIZER` |
-| 6 | `news_region_analyzer.py` | 公积金地域分析 | 条件触发+`ENABLE_REGION_ANALYZER` |
-| 7 | `tobacco_gov_crawler.py` | 烟草官网3栏目爬取 | 条件触发（含中国烟草时） |
+| 6 | 地域分析 | 公积金地域在步骤 5 一并处理，`news_region_analyzer.py` 仅作手动补充 | 无独立日批调用 |
+| 7 | `tobacco_gov_crawler.py` | 烟草官网五个栏目 | 需含中国烟草且未关闭 `ENABLE_TOBACCO_CRAWLER`，生产服务器关闭此步 |
 
 ### 日批正文抓取的等待上限
 
@@ -270,6 +277,8 @@ AUTO_MIGRATE_DEDUP_INDEX=1 python write_to_mysql.py --date YYYY-MM-DD     # 仅�
 - **公开路由**：`/`（新闻看板）、`/date/<date>`（单日浏览）、`/database`（数据库查看）
 - **管理路由**（需Basic Auth）：`/admin/keywords`、`/admin/models`、`/admin/runs`、`/admin/business-type-dashboard`（公积金标注看板）、`/admin/business-types`（二级标签合并）
 
+- **评分只读页**　`/admin/scoring` 核对原请求，`/admin/scoring/prompts` 查看规则，`/admin/scoring/reviews` 查看每日复检。规则变更遵循[网页外评测与发布流程](scoring_quality/README.md#在网页外评测与发布)。
+
 ## 测试
 
 首页慢查询、日期索引维护及分页验收见 [首页性能说明](docs/home-performance.md)。
@@ -283,6 +292,7 @@ pip install -r requirements-dev.txt
 python run_config_tests.py
 ```
 
+默认回归包含评分质量测试，干净检出即可运行。仅在已有受限校准材料的开发环境运行[私有候选验收](scoring_quality/README.md#离线核验)。下列整批试跑会访问真实外部服务，切换数据表不能隔离这些服务。
 
 ```bash
 # 开发测试：用 scored_news_test 表

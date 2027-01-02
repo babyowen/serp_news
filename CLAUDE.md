@@ -20,12 +20,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-自动化新闻采集与AI分析系统。7步流水线：采集 → 正文提取 → AI评分 → 数据库写入 → 单条摘要 → 地域分析 → 烟草爬虫。Bootstrap管理前端支持关键词配置、模型查看、运行监控。
+先读 [开发约定](AGENTS.md)、[业务需求](REQUIREMENTS.md)、[技术入口](README.md)和[问题档案](ISSUES.md)。新加坡服务器执行正式日批与评分复检，iMac 独立采集烟草官网，Mac mini 负责巡检。[评分后台只读](scoring_quality/README.md)，发布仅通过受控的网页外流程。
 
 ## 常用命令
 
 ```bash
-# 运行完整流水线（默认处理昨天新闻，7步）
+# 运行完整流水线（默认处理昨天新闻，第七步由烟草采集开关控制）
 python main.py
 python main.py YYYY-MM-DD          # 指定日期
 
@@ -72,13 +72,13 @@ git -c credential.helper='!f() { echo "username=babyowen"; echo "password=$(/opt
 
 | 步骤 | 脚本 | 说明 | 控制 |
 |------|------|------|------|
-| 1 | `fetch_and_filter.py` → `news_fetcher.py` | 5源采集，去重合并 | - |
+| 1 | `fetch_and_filter.py` → `news_fetcher.py` | 原四个搜索引擎与可选 DeepSeek Search 合并 | `ENABLE_DEEPSEEK_SEARCH` |
 | 2 | `fetch_content.py` | 5级兜底正文提取 | - |
 | 3 | `news_scorer.py` | AI评分0-5分，3线程并发 | - |
 | 4 | `write_to_mysql.py` | MySQL持久化 | - |
 | 5 | `news_item_summarizer.py` | 单条500字摘要（公积金同时写地域和业务类型） | `ENABLE_ITEM_SUMMARIZER` |
 | 6 | 地域分析 | 由单条摘要阶段一并处理 | - |
-| 7 | `tobacco_gov_crawler.py` | 烟草官网5板块爬取，支持`--date`指定日期 | 条件触发（含中国烟草时） |
+| 7 | `tobacco_gov_crawler.py` | 烟草官网5板块爬取，支持`--date`指定日期 | 含中国烟草且允许官网采集时执行，生产服务器关闭此步 |
 
 > `news_region_analyzer.py` 保留为独立脚本，可用于补充或应急处理地域数据；主流程不再单独启动它。
 
