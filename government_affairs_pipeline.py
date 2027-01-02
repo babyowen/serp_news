@@ -147,7 +147,7 @@ def _collect_search(folder, term, run_search):
 
 def _deduplicate_search(rows):
     unique = {}
-    for row in rows:
+    for row in sorted(rows, key=lambda item: item.get("sourceapi") == "deepseek_search"):
         key = (str(row.get("title") or "").strip(), str(row.get("link") or "").strip())
         unique.setdefault(key, row)
     return list(unique.values())

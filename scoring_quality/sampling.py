@@ -40,7 +40,7 @@ def batches(root, day, topics):
 
 def excluded(row, day):
     source = row.get("sourceapi")
-    if source == "deepseek_search":
+    if source == "deepseek_search" and row.get("ds_daily") is not True:
         return "DS 试验"
     if source == "官网抓取":
         return "官网固定赋分"

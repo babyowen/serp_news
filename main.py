@@ -133,7 +133,7 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
     for search_kw in SEARCH_KEYWORDS[main_kw]:
         # 调用采集脚本，采集结果临时存储
         tmp_file = f"output/{date}/tmp_{date}_{main_kw}_{search_kw}.json"
-        cmd = shlex.join([sys.executable, "fetch_and_filter.py", search_kw, date, "--output", tmp_file])
+        cmd = shlex.join([sys.executable, "fetch_and_filter.py", search_kw, date, "--main_keyword", main_kw, "--output", tmp_file])
         
         # 使用安全的subprocess调用
         success = safe_subprocess_run(
@@ -178,7 +178,7 @@ def execute_news_fetching(date, main_kw, *, collect_wechat=None):
     
     # 合并去重（按 title+link）
     unique = {}
-    for item in all_news:
+    for item in sorted(all_news, key=lambda row: row.get("sourceapi") == "deepseek_search"):
         key = (item.get('title', '').strip(), item.get('link', '').strip())
         if key not in unique:
             unique[key] = item

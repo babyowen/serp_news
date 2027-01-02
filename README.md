@@ -9,7 +9,7 @@ Bing 新闻的请求参数、来源异常日志及生产诊断见 [Bing 渠道�
 ## 核心特性
 
 - **7步流水线**：采集 → 正文提取 → AI评分 → 数据库写入 → 单条摘要 → 地域分析 → 烟草爬虫
-- **多源采集**：Google News、百度新闻、Bing News、DuckDuckGo News、GNews，共5个平台
+- **多源采集**　日批使用 Google News、百度新闻、Bing News、DuckDuckGo News，另可启用 DeepSeek Search。
 - **多级兜底正文提取**：MSN 公开详情/腾讯内嵌正文/定制规则 → trafilatura → newspaper3k → Playwright → Selenium
 - **AI智能评分**：0-5分量化评估，支持关键词专属评分标准，3线程并发
 - **单条500字摘要**：对3分及以上新闻生成精炼摘要
@@ -81,6 +81,17 @@ python config_cli.py --store "$SERP_CONFIG_STORE" init --defaults
 ```
 
 将该绝对路径写入本地 `.env` 的 `SERP_CONFIG_STORE`。运行配置文件必须在部署目录之外；Web 和定时任务读取同一配置路径。初次未初始化、文件损坏或版本不兼容时程序会明确报错。
+
+### DeepSeek Search 日常采集
+
+[需求与验收范围 #66](https://github.com/babyowen/serp_news/issues/66) 与 [隔离验收脚本](tests/ds_mysql_acceptance.py)。
+
+- 默认关闭。正式切换时先停用独立试验的定时采集与重复评分，保留历史归档。仅在日批运行环境提供 `DEEPSEEK_SEARCH_API_KEY` 并设 `ENABLE_DEEPSEEK_SEARCH=1`。不改搜索关键词、模型、提示词或数据库结构。外置配置沿用批次绑定。请从新业务日开始，已有采集结果仍按现有续跑规则复用。
+- 每个启用的搜索词按北京时间目标日单次请求最多 50 条，复用搜索日期过滤、原文核验和正文抓取。仅在原文无日期证据且无冲突时允许经复验的搜索日期兜底。搜索摘要不进入评分。原渠道在同专题同链接时优先。保留现有同批评分去重和入库查重，不提前查历史库，也不把同一事件的不同报道合并成一篇。
+- 每词日志记录 `DS:ok`、`DS:empty`、`DS:partial` 或 `DS:failed`。关闭时维持原日志。异常不使原搜索或官微阶段失败。核对 `output/<业务日>/diagnostics/deepseek_search/` 中的专题、检索词、有效结果和时间证据。每个检索词保留本次去重前的可用搜索结果，超出 255 字符的标题和媒体名在进入主流程时缩短，完整值保存在诊断记录中。此记录不代表最终入库数量或完整的媒体转载数。
+- `sourceapi=deepseek_search` 标识 DS，`source` 是原媒体。正式评分文件另带 `ds_daily=true`，可参与日常复检。历史试验稿保持隔离。核对新增、重复、历史分数及摘要时要直接查库，不以作业结束代替数据验收。
+- 回退时在下个新批次前设 `ENABLE_DEEPSEEK_SEARCH=0`。已生成的批次、原有摘要与历史入库数据均保留。进行中的批次不要切换开关。
+- 运行 `python -B run_config_tests.py` 做离线回归。另用 `python -B tests/ds_mysql_acceptance.py` 做真实写库验收。此命令需要本机 Docker，使用一次性 MySQL 8.4 容器、回环端口及合成样本，模拟搜索、网页和模型，不读取正式服务配置。分别核对关闭、正常、超时，复跑同日并模拟写库失败。真实官微和官网不开启，其分支用既有独立回归覆盖。
 
 ### 创建数据库表
 

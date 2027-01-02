@@ -102,7 +102,7 @@ def assess_publication_evidence(evidence, target_date):
             'reason':reason, 'published_date':published, 'evidence':evidence}
 
 
-SEARCH_SOURCES = {'serp_baidunews', 'serp_googlenews', 'serp_bingnews', 'serp_duckduckgo_news'}
+SEARCH_SOURCES = {'serp_baidunews', 'serp_googlenews', 'serp_bingnews', 'serp_duckduckgo_news', 'deepseek_search'}
 
 
 def search_date_evidence(row, target_date):

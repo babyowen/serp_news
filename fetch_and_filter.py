@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # =========================================
 # 新闻采集过滤主程序
-# 主要功能：从四大新闻API采集新闻，过滤昨天新闻，去重、黑名单过滤，保存结果
+# 原有搜索渠道与可选 DS 来源按同一业务日过滤、合并。
 # =========================================
 import os
 import sys
@@ -13,6 +13,7 @@ import re
 from news_dates import reference_time, absolute_time, is_relative, parse_search_date
 from news_fetcher import fetch_serpapi_google_news, fetch_serpapi_baidu_news, fetch_serpapi_bing_news, fetch_serpapi_duckduckgo_news
 from news_fetcher import has_serpapi_error
+from deepseek_search import search as search_deepseek
 from config import DEFAULT_KEYWORDS, SEARCH_KEYWORDS, blacklist_keywords
 from error_handler import (
     setup_global_exception_handler,
@@ -189,9 +190,14 @@ def main():
                 ('DDG', duck_data, 'news_results'),
             )
         }
+        # Optional DS failures must never mark the existing government/WeChat stage failed.
+        failed_sources = [name for name, state in states.items() if state == 'failed']
+        ds_state, ds_news = search_deepseek(main_keyword, keyword, fetch_date, filter_search_rows)
+        ds_count = "" if ds_state == "disabled" else f" DS:{len(ds_news)}"
+        if ds_state != "disabled":
+            states["DS"] = ds_state
         source_status_line = '[来源状态] ' + ' '.join(f'{name}:{state}' for name, state in states.items())
         print(source_status_line)
-        failed_sources = [name for name, state in states.items() if state == 'failed']
         if failed_sources:
             print(f"[WARN] {main_keyword}/{search_keyword or keyword} 来源失败: {', '.join(failed_sources)}；保留其它来源结果")
         if main_keyword == "江苏机关事务" and failed_sources:
@@ -219,7 +225,7 @@ def main():
                 item['source'] = normalize_source(item)
 
         # 合并：使用所有搜索引擎的结果
-        all_news = baidu_news + google_news + bing_news + duck_news
+        all_news = baidu_news + google_news + bing_news + duck_news + ds_news
 
         # 去重（按title+link）
         unique = {}
@@ -248,7 +254,7 @@ def main():
                 f"\n[{now}]\n"
                 f"执行程序: 新闻采集\n"
                 f"[关键词] {main_keyword} / {search_keyword or keyword}\n"
-                f"[来源] Google:{len(google_news)} Baidu:{len(baidu_news)} Bing:{len(bing_news)} DDG:{len(duck_news)}\n"
+                f"[来源] Google:{len(google_news)} Baidu:{len(baidu_news)} Bing:{len(bing_news)} DDG:{len(duck_news)}{ds_count}\n"
                 f"{source_status_line}\n"
                 f"[保存] 去重后: {len(filtered_news)}条\n"
                 f"==============================\n"
@@ -265,6 +271,8 @@ def main():
             status_msg = "采集完成"
         if failed_sources:
             status_msg += f"；来源不完整: {', '.join(failed_sources)}"
+        if ds_state in {"failed", "partial"}:
+            status_msg += f"；DS 来源异常 {ds_state}，保留原渠道"
         log_script_complete("fetch_and_filter.py", success=success, message=status_msg)
         return success
         
