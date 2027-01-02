@@ -296,7 +296,7 @@ def test_real_recovery_delivers_good_body_without_waiting_for_empty_one(tmp_path
     folder=Path("output")/DAY;folder.mkdir(parents=True)
     path=folder/f"{DAY}_公积金.json";path.write_text(json.dumps([good,bad]))
     monkeypatch.setattr(fc,"fetch_publication_page",lambda _: ("",'<meta name="pubdate" content="2026-10-05">'))
-    monkeypatch.setattr(fc,"fetch_article_content",lambda _: ("",0,False))
+    monkeypatch.setattr(fc,"fetch_batch_body",lambda _, **kw: ("",0,False))
     calls=[]
     def score(*a,**kw):calls.append(a[0]);return ScoreResult(4,"ok")
     monkeypatch.setattr(ns,"score_news_result",score)
@@ -400,7 +400,7 @@ def test_content_persistence_never_truncates_raw_batch(tmp_path,monkeypatch):
     item=row("accepted");item.update(content="",wordcount=0)
     folder=Path("output")/DAY;folder.mkdir(parents=True)
     path=folder/f"{DAY}_公积金.json";path.write_text(json.dumps([item]))
-    monkeypatch.setattr(fc,"fetch_article_content",lambda _: ("有效正文"*80,320,False))
+    monkeypatch.setattr(fc,"fetch_batch_body",lambda _, **kw: ("有效正文"*80,320,False))
     original=builtins.open
     def guard(file,mode="r",*a,**kw):
         if Path(file)==path and "w" in mode:

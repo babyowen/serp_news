@@ -150,7 +150,7 @@ def test_date_quarantine_prevents_browser_fallback(tmp_path, monkeypatch, date, 
     import fetch_content
     http(monkeypatch, page(date=date))
     path = input_file(tmp_path, monkeypatch, '江苏机关事务', [{'title': TITLE, 'link': URL}])
-    monkeypatch.setattr(fetch_content, 'fetch_article_content', lambda _: pytest.fail('quarantined page refetched'))
+    monkeypatch.setattr(fetch_content, 'fetch_batch_body', lambda _, **kw: pytest.fail('quarantined page refetched'))
     assert fetch_content.process_json('江苏机关事务', DATE)
     assert json.loads(path.read_text())[0]['publication_check']['status'] == want
 
@@ -172,7 +172,7 @@ def test_accepted_non_tencent_headline_uses_body_fallback(tmp_path, monkeypatch)
     import fetch_content
     http(monkeypatch, page())
     path = input_file(tmp_path, monkeypatch, '江苏机关事务', [{'title': TITLE, 'link': 'https://example.com/news'}])
-    monkeypatch.setattr(fetch_content, 'fetch_article_content', lambda _: (BODY, len(BODY), False))
+    monkeypatch.setattr(fetch_content, 'fetch_batch_body', lambda _, **kw: (BODY, len(BODY), False))
     assert fetch_content.process_json('江苏机关事务', DATE)
     assert json.loads(path.read_text())[0]['content'] == BODY
 
@@ -180,7 +180,7 @@ def test_accepted_non_tencent_headline_uses_body_fallback(tmp_path, monkeypatch)
 def test_legacy_non_tencent_empty_content_resume_is_unchanged(tmp_path, monkeypatch):
     import fetch_content
     path = input_file(tmp_path, monkeypatch, '养老', [{'title': TITLE, 'link': 'https://example.com/news', 'content': ''}])
-    monkeypatch.setattr(fetch_content, 'fetch_article_content', lambda _: pytest.fail('legacy row unexpectedly refetched'))
+    monkeypatch.setattr(fetch_content, 'fetch_batch_body', lambda _, **kw: pytest.fail('legacy row unexpectedly refetched'))
     assert fetch_content.process_json('养老', DATE)
     assert json.loads(path.read_text())[0]['content'] == ''
 
@@ -212,7 +212,7 @@ def test_tencent_repair_preserves_other_sites_complete_body(tmp_path, monkeypatc
         if url == 'https://example.com/news':
             return '', 0, False  # A transient failure must not erase cached evidence.
         return original_fetch(url, max_retries=1)
-    monkeypatch.setattr(fetch_content, 'fetch_article_content', fetch)
+    monkeypatch.setattr(fetch_content, 'fetch_batch_body', lambda url, **kw: fetch(url))
     path = input_file(tmp_path, monkeypatch, '未来关键词', [
         {'title': '其他网站已经抓好的文章', 'link': 'https://example.com/news',
          'content': BODY + '其他网站的内容', 'wordcount': len(BODY) + 8},
@@ -241,7 +241,7 @@ def test_http_failure_during_cached_title_recheck_keeps_date_but_not_bad_body(tm
     def unavailable(*args, **kwargs):
         raise fetch_content.requests.HTTPError('HTTP 503')
     monkeypatch.setattr(fetch_content.requests, 'get', unavailable)
-    monkeypatch.setattr(fetch_content, 'fetch_article_content', lambda _: ('', 0, False))
+    monkeypatch.setattr(fetch_content, 'fetch_batch_body', lambda _, **kw: ('', 0, False))
     assert fetch_content.process_json('江苏机关事务', DATE)
     row = json.loads(path.read_text())[0]
     assert row['publication_check']['status'] == 'accepted'

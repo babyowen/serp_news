@@ -43,7 +43,7 @@ def test_raw_invalid_body_retains_publication_evidence_and_reason(tmp_path,monke
  monkeypatch.chdir(tmp_path);monkeypatch.setenv('RUN_LOG_PATH',str(tmp_path/'run.log'))
  p=tmp_path/'output/2026-10-06/2026-10-06_公积金.json';p.parent.mkdir(parents=True)
  row=dated(body);row['custom_grab']=True;row['wordcount']=len(body);p.write_text(json.dumps([row]))
- monkeypatch.setattr(fc,'fetch_article_content',lambda *_:pytest.fail('known rejected body must not loop in the fetch stage'))
+ monkeypatch.setattr(fc,'fetch_batch_body',lambda *_, **kw:pytest.fail('known rejected body must not loop in the fetch stage'))
  assert fc.process_json('公积金','2026-10-06')
  saved=json.loads(p.read_text())[0]
  assert saved['publication_check']==row['publication_check'] and saved['content']==body
@@ -118,7 +118,7 @@ def test_newly_fetched_error_is_preserved_but_not_counted_success(tmp_path,monke
  monkeypatch.chdir(tmp_path);monkeypatch.setenv('RUN_LOG_PATH',str(tmp_path/'run.log'))
  p=tmp_path/'output/2026-10-06/2026-10-06_公积金.json';p.parent.mkdir(parents=True)
  row=dated('');p.write_text(json.dumps([row]))
- monkeypatch.setattr(fc,'fetch_article_content',lambda *_:(ERROR,len(ERROR),False))
+ monkeypatch.setattr(fc,'fetch_batch_body',lambda *_, **kw:(ERROR,len(ERROR),False))
  assert fc.process_json('公积金','2026-10-06')
  saved=json.loads(p.read_text())[0]
  assert saved['content']==ERROR and saved['content_quality']['reason']=='error_page'

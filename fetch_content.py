@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 import trafilatura
 import time
 import random
+from itertools import chain
+from body_worker import fetch_batch_body
 import logging
 from newspaper import Article
 from selenium import webdriver
@@ -168,7 +170,7 @@ def get_chrome_options_for_windows():
     # Windows专用实验性选项
     options.add_experimental_option('excludeSwitches', ['enable-logging', 'enable-automation'])
     options.add_experimental_option('useAutomationExtension', False)
-    options.add_experimental_option('detach', True)
+    options.add_experimental_option('detach', False)
     
     # Windows环境下的首选项设置
     prefs = {
@@ -228,12 +230,12 @@ def fetch_article_content_with_selenium(url):
             'article', '.article-content', '#main-content', '.content', '.news_content', '.content-article', '.news-content'
         ]
         text = ''
-        for selector in candidates:
-            elems = driver.find_elements('css selector', selector)
-            for elem in elems:
-                t = elem.text.strip()
-                if len(t) > len(text):
-                    text = t
+        # One shared implicit wait for the whole selector list. Seven independent
+        # waits used to cost 70 seconds on a page without any article.
+        for elem in driver.find_elements(By.CSS_SELECTOR, ', '.join(candidates)):
+            t = elem.text.strip()
+            if len(t) > len(text):
+                text = t
         if is_tencent_news_url(url) and not usable_article_text(text, driver.title):
             return '', 0, False
         return text, len(text), False
@@ -330,6 +332,10 @@ def _record_extraction_failure(method, url, error):
 
 
 def _valid_extracted_body(text, title='', custom=False):
+    # Some security interstitials contain enough prose to look like an article.
+    if (isinstance(text, str) and 'Performing security verification' in text[:150]
+            and 'This website uses a security service to protect against malicious bots' in text[:350]):
+        return False
     return (isinstance(text, str) and bool(text.strip()) and not is_garbled(text)
             and not article_text_is_placeholder(text)
             and (custom or usable_article_text(text, title)))
@@ -711,7 +717,11 @@ def process_json(keyword, date_str=None, mode='正式'):
     # 1. 先抓取正文，写入item，并加同一网站间隔
     prev_domain = None
     filtered_news_list = []
-    for item in news_list:
+    deferred = []
+    # Append each article to the output once in its original position. Revisit
+    # only failed generic fallbacks after all first attempts for this topic.
+    work = chain(((row, False) for row in news_list), ((row, True) for row in deferred))
+    for item, retry in work:
         # Other custom site rules accept short bodies as successful extraction.
         if item.get("wechat_article_id") or cached_custom_body_complete(item):
             filtered_news_list.append(item)
@@ -742,7 +752,9 @@ def process_json(keyword, date_str=None, mode='正式'):
         # 增强日志记录：添加关键词和新闻标题信息
         title = item.get('title', '无标题')
         news_logger.content_fetch_start(keyword, title, url)
-        
+        if not retry:
+            filtered_news_list.append(item)
+
         try:
             if is_jfdaily_news_url(url):
                 article = fetch_jfdaily_article(url, max_retries=3)
@@ -767,7 +779,20 @@ def process_json(keyword, date_str=None, mode='正式'):
                     check['link'] = url
                     item['publication_check'] = check
             else:
-                content, wordcount, custom_grab = fetch_article_content(url)
+                started = time.monotonic()
+                reason = 'empty'
+                try:
+                    content, wordcount, custom_grab = fetch_batch_body(url, retry=retry)
+                except (TimeoutError, ChildProcessError, OSError, ValueError) as exc:
+                    content, wordcount, custom_grab = '', 0, False
+                    reason = type(exc).__name__
+                phase = '补抓' if retry else '首轮'
+                elapsed = time.monotonic() - started
+                if not wordcount and not retry:
+                    deferred.append(item)
+                    news_logger.info(f"[{keyword}] 正文首轮 {elapsed:.2f}s {reason}，转入补抓")
+                    continue
+                news_logger.info(f"[{keyword}] 正文{phase} {elapsed:.2f}s {('ok' if wordcount else reason)}")
             if ((is_tencent_news_url(url) or is_msn_news_url(url) or is_jfdaily_news_url(url))
                     and (not usable_article_text(content, title) or is_garbled(content))):
                 content, wordcount, custom_grab = '', 0, False
@@ -803,7 +828,6 @@ def process_json(keyword, date_str=None, mode='正式'):
             item['wordcount'] = 0
             item['custom_grab'] = False
             
-        filtered_news_list.append(item)
     # Persist the batch and review state with one atomic replacement.
     for item in filtered_news_list:
         annotate_content_quality(item)

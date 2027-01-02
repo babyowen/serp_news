@@ -170,8 +170,8 @@ def integration(monkeypatch, tmp_path):
     monkeypatch.setattr(news_scorer, "score_news_result", score)
     monkeypatch.setattr(fetch_content, "fetch_publication_page",
                         lambda *_: pytest.fail("unexpected generic date request"))
-    monkeypatch.setattr(fetch_content, "fetch_article_content",
-                        lambda *_: pytest.fail("unexpected generic browser request"))
+    monkeypatch.setattr(fetch_content, "fetch_batch_body",
+                        lambda *_, **kw: pytest.fail("unexpected generic browser request"))
     accounts = [a for a in wechat_collector.load_registry()["accounts"] if a["enabled"]]
     pages = {(a["ghid"], ""): [page(ghid=a["ghid"])] for a in accounts}
     provider = Provider(pages)

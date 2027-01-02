@@ -168,7 +168,7 @@ def test_date_check_uses_explicit_publication_in_beijing_time(tmp_path, monkeypa
     import news_freshness
     http(monkeypatch, payload(publishedDateTime=stamp))
     path = input_file(tmp_path, monkeypatch, '江苏机关事务', [{'title': TITLE, 'link': URL}])
-    monkeypatch.setattr(fetch_content, 'fetch_article_content', lambda _: pytest.fail('date check should reuse MSN response'))
+    monkeypatch.setattr(fetch_content, 'fetch_batch_body', lambda _, **kw: pytest.fail('date check should reuse MSN response'))
     assert fetch_content.process_json('江苏机关事务', DATE)
     row = json.loads(path.read_text())[0]
     check = row['publication_check']
@@ -289,7 +289,7 @@ def test_msn_resume_preserves_other_sites_short_successful_custom_body(tmp_path,
                 'content': short_body, 'wordcount': len(short_body), 'custom_grab': True}
     path = input_file(tmp_path, monkeypatch, '新关键词', [existing,
                       {'title': TITLE, 'link': URL, 'content': '', 'wordcount': 0}])
-    monkeypatch.setattr(fetch_content, 'fetch_article_content', lambda _: ('', 0, False))
+    monkeypatch.setattr(fetch_content, 'fetch_batch_body', lambda _, **kw: ('', 0, False))
     assert fetch_content.process_json('新关键词', DATE)
     rows = json.loads(path.read_text())
     assert {key:rows[0][key] for key in existing} == existing
